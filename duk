@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+# duk -- the old short name. It still works and runs the same compiler.
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from kyre import main
+sys.exit(main(sys.argv))

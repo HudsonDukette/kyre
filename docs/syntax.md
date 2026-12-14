@@ -1,0 +1,185 @@
+# Syntax reference
+
+## The shape of a file
+
+A file is a list of statements. A block is a group of statements under a
+header. The block is indented, like Python. Use spaces or tabs; a tab counts as
+four spaces. A line that starts with `#` is a comment.
+
+```kyre
+# a comment
+n = 3
+if n > 2
+  p "big"   # another comment
+```
+
+## Values
+
+| type | written as | notes |
+|---|---|---|
+| int | `42`, `-7` | 64-bit whole number, wraps on overflow |
+| float | `1.5`, `2e9` | 64-bit float |
+| bool | `true`, `false` | |
+| string | `"text"` | |
+| list | `[1, "a"]` | any values, in order |
+| map | `{"a": 1}` | keys are strings, sorted when you list them |
+| nil | `nil` | the empty value |
+
+`type(x)` gives the type name as a string.
+
+## Numbers
+
+```kyre
+p 7 / 2      # 3.5    always a float
+p 7 // 2     # 3      floor division, whole number
+p -7 // 2    # -4     floor, not truncation
+p 7 % 3      # 1      floor modulo
+p 2 ** 10    # 1024
+```
+
+Precedence, from tight to loose: `**`, unary `-`, `* / // %`, `+ -`, `..`,
+comparisons, `not`, `and`, `or`, then the `a if c else b` form.
+
+## Strings
+
+```kyre
+s = "hi"
+p s + " there"        # + joins two strings
+p "n is " + 5         # a number joins as text
+p "n is {5 * 2}"      # { } puts a value in the text
+p "quote: \""         # \" \\ \{ \n \t \r
+p s[0], s[0..2], len(s)
+```
+
+`+` with a string on either side makes a string. `s[i]` gives one character,
+`s[a..b]` gives a piece, `len(s)` gives the length.
+
+## Lists
+
+```kyre
+l = [3, 1, 2]
+p l[0], l[-1]     # 3 2      -1 counts from the end
+p l[0..2]         # [3, 1]
+l[0] = 9          # change an item
+push(l, 4)        # add to the end
+last = pop(l)     # take from the end
+p sort(l)         # [1, 2, 3]   sorts in place
+p reverse(l)      # [3, 2, 1]
+p sum(l), len(l)
+p 2 in l          # true
+```
+
+## Maps
+
+```kyre
+m = {}
+m["a"] = 1
+m["b"] += 2       # a key that is not there starts at nil
+p m["a"], m["a b"]   # 1 nil  a missing key gives nil
+p has(m, "a")     # true
+p keys(m)         # ["a", "b"]   always sorted
+p vals(m)
+del(m, "a")
+for k in m        # walks the keys, sorted
+  p k, m[k]
+```
+
+A key is turned into text. `m[1]` and `m["1"]` are the same entry.
+
+## Statements
+
+```kyre
+x = 1
+x += 2            # also -= *= /=
+if x > 2
+  p "big"
+elif x == 2
+  p "two"
+else
+  p "small"
+
+if x > 0 p "one line if"     # one statement after the header
+
+while x > 0
+  x -= 1
+  if x == 2 continue
+  if x == 1 break
+
+for i in 0..10      # 0 up to 9
+for x in [1, 2]     # each item
+for c in "abc"      # each character
+for k in m          # each key of a map
+```
+
+`break` leaves a loop. `continue` goes to the next round.
+
+The one-line form of `a if c else b` is a value:
+
+```kyre
+label = "yes" if n > 0 else "no"
+```
+
+## Functions
+
+```kyre
+f add(a, b)
+  a + b
+
+f add2(a: int, b: int) -> int
+  a + b
+
+p add(1, 2), add2(3, 4)
+```
+
+- The last value in the body is the result. `return` also works and leaves at
+  once.
+- A type after a name (`a: int`) or after the bracket (`-> int`) is a promise.
+  It is not needed. Kyre checks it when it builds the program.
+- A function with no values can be called by its name alone.
+- A call can be written `add(1, 2)` or, as a whole statement, `add 1, 2`.
+
+```kyre
+f greet()
+  p "hi"
+
+greet
+```
+
+## Other files
+
+```kyre
+use util        # reads util.kyre next to this file
+use std         # the standard library
+use "old.kyre"  # a file by path
+```
+
+The file is looked for in this order: the folder of the file that says `use`,
+then `KYRE_PATH`, then the Kyre `lib/` folder. A module holds functions. A
+function defined in your own file wins over an imported one with the same name.
+Two imported files that use each other in a loop is an error.
+
+## Built-in functions
+
+`p`, `write`, `len`, `str`, `int`, `num`, `type`, `ms`, `split`, `join`,
+`upper`, `lower`, `trim`, `sort`, `reverse`, `push`, `pop`, `keys`, `vals`,
+`has`, `del`, `sum`, `min`, `max`, `abs`, `sqrt`, `floor`, `ceil`, `list`,
+`map`, `input`. See the [standard library page](stdlib.md).
+
+## Errors
+
+All errors name the file and the line.
+
+```
+kyre: error: hello.kyre:3: unknown name 'nme'
+kyre: runtime error at line 4: list index 5 is out of range (length 3)
+```
+
+## What Kyre does not have yet
+
+- No classes and no objects.
+- No closures or lambdas. A function cannot be passed as a value.
+- No garbage collector. Memory is not given back during a run, so a program
+  that builds millions of strings will grow.
+- Integer overflow wraps instead of raising an error.
+- A map remembers no order. `keys` hands back sorted keys.
+- A module cannot keep its own top-level values; a module holds functions.

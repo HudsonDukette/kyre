@@ -1,0 +1,6 @@
+n = 5
+p "hello from Kyre"
+f sq(x)
+  x * x
+for i in 0..n
+  p "{i} squared is {sq(i)}"

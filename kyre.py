@@ -1,0 +1,1716 @@
+#!/usr/bin/env python3
+# Kyre -- a coding language built for AI, by Hudson Dukette.
+#
+# This file is the whole compiler. It reads a .kyre file, checks it, turns it
+# into C, asks the C compiler for a binary, and runs the binary.
+#
+#   kyre file.kyre          compile and run
+#   kyre build file.kyre    compile to a binary
+#   kyre check file.kyre    check only, no binary
+#   kyre emit file.kyre     print the C code
+#   kyre test               run the test suite
+#
+# Kyre is small on purpose. There is no garbage collector and no virtual
+# machine: the C compiler does the heavy work.
+
+import hashlib
+import os
+import sys
+import subprocess
+
+VERSION = "0.3.0"
+HERE = os.path.dirname(os.path.realpath(__file__))
+RT_DIR = os.path.join(HERE, "rt")
+LIB_DIR = os.path.join(HERE, "lib")
+CACHE_ROOT = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "kyre")
+
+CC = os.environ.get("CC", "cc")
+# -O3 with the CPU tuning of the build machine, the same treatment Rust gets
+# below. -fwrapv keeps whole numbers wrapping instead of undefined on overflow.
+CFLAGS = ["-O3", "-march=native", "-fwrapv", "-std=gnu11", "-w"]
+
+
+# ---------------------------------------------------------------- errors
+
+class KyreError(Exception):
+    def __init__(self, msg, line=None, file=None):
+        super().__init__(msg)
+        self.msg = msg
+        self.line = line
+        self.file = file
+
+    def render(self):
+        where = ""
+        if self.file:
+            where = self.file
+            if self.line:
+                where += ":%d" % self.line
+            where += ": "
+        elif self.line:
+            where = "line %d: " % self.line
+        return "kyre: error: %s%s" % (where, self.msg)
+
+
+# ---------------------------------------------------------------- lexer
+
+KEYWORDS = {
+    "f", "if", "elif", "else", "while", "for", "in", "return", "break",
+    "continue", "use", "and", "or", "not", "true", "false", "nil",
+}
+OPS2 = ("**", "//", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "..", "->")
+OPS1 = "+-*/%<>=()[],:.{};"
+
+
+def lex(src, fname):
+    toks = []
+    i, line, n = 0, 1, len(src)
+    indents = [0]
+    depth = 0
+    htok = False
+    while i < n:
+        c = src[i]
+        if c == "\n":
+            if depth == 0 and htok:
+                toks.append(("nl", None, line))
+                htok = False
+            line += 1
+            i += 1
+            if depth == 0:
+                j = i
+                col = 0
+                while j < n and src[j] in " \t":
+                    col += 4 if src[j] == "\t" else 1
+                    j += 1
+                if j < n and src[j] == "#":
+                    while j < n and src[j] != "\n":
+                        j += 1
+                    i = j
+                    continue
+                if j >= n:
+                    i = j
+                    break
+                if src[j] == "\n":
+                    i = j
+                    continue
+                if col > indents[-1]:
+                    indents.append(col)
+                    toks.append(("indent", col, line))
+                elif col < indents[-1]:
+                    while len(indents) > 1 and col < indents[-1]:
+                        indents.pop()
+                        toks.append(("dedent", col, line))
+                    if col != indents[-1]:
+                        raise KyreError("this line does not line up with the code above", line, fname)
+                i = j
+                htok = False
+            continue
+        if c in " \t\r":
+            i += 1
+            continue
+        if c == "#":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if c == '"':
+            parts = []
+            buf = []
+            i += 1
+            sline = line
+            while True:
+                if i >= n:
+                    raise KyreError("this string never ends", sline, fname)
+                ch = src[i]
+                if ch == '"':
+                    i += 1
+                    break
+                if ch == "\\":
+                    i += 1
+                    if i >= n:
+                        raise KyreError("this string never ends", sline, fname)
+                    e = src[i]
+                    if e == "n":
+                        buf.append("\n")
+                    elif e == "t":
+                        buf.append("\t")
+                    elif e == "r":
+                        buf.append("\r")
+                    elif e in '"\\{':
+                        buf.append(e)
+                    else:
+                        raise KyreError("unknown escape \\%s in a string" % e, line, fname)
+                    i += 1
+                    continue
+                if ch == "{":
+                    if buf:
+                        parts.append(("lit", "".join(buf)))
+                        buf = []
+                    j = i + 1
+                    d = 1
+                    while j < n and d > 0:
+                        cj = src[j]
+                        if cj == "\\":
+                            j += 2
+                            continue
+                        if cj == "{":
+                            d += 1
+                        elif cj == "}":
+                            d -= 1
+                        elif cj == '"':
+                            j += 1
+                            while j < n and src[j] != '"':
+                                j += 2 if src[j] == "\\" else 1
+                        if d > 0:
+                            j += 1
+                    if d != 0:
+                        raise KyreError("this { in a string never closes", sline, fname)
+                    inner = src[i + 1:j].strip().replace('\\"', '"').replace("\\{", "{").replace("\\}", "}")
+                    parts.append(("expr", inner, sline))
+                    i = j + 1
+                    continue
+                if ch == "\n":
+                    line += 1
+                buf.append(ch)
+                i += 1
+            if buf:
+                parts.append(("lit", "".join(buf)))
+            toks.append(("str", parts, sline))
+            htok = True
+            continue
+        if c.isdigit():
+            j = i
+            isf = False
+            while j < n and src[j].isdigit():
+                j += 1
+            if j + 1 < n and src[j] == "." and src[j + 1].isdigit():
+                isf = True
+                j += 1
+                while j < n and src[j].isdigit():
+                    j += 1
+            if j < n and src[j] in "eE":
+                k = j + 1
+                if k < n and src[k] in "+-":
+                    k += 1
+                if k < n and src[k].isdigit():
+                    isf = True
+                    j = k
+                    while j < n and src[j].isdigit():
+                        j += 1
+            toks.append(("flt" if isf else "int", src[i:j], line))
+            i = j
+            htok = True
+            continue
+        if c.isalpha() or c == "_":
+            j = i
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            w = src[i:j]
+            toks.append(("kw" if w in KEYWORDS else "name", w, line))
+            i = j
+            htok = True
+            continue
+        two = src[i:i + 2]
+        if two in OPS2:
+            toks.append(("op", two, line))
+            i += 2
+            htok = True
+            continue
+        if c in OPS1:
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth = max(0, depth - 1)
+            toks.append(("op", c, line))
+            i += 1
+            htok = True
+            continue
+        raise KyreError("unexpected character %r" % c, line, fname)
+    if htok:
+        toks.append(("nl", None, line))
+    while len(indents) > 1:
+        indents.pop()
+        toks.append(("dedent", 0, line))
+    toks.append(("eof", None, line))
+    return toks
+
+
+# ---------------------------------------------------------------- parser
+# Every node is a tuple. The line number is the last item of most nodes.
+
+TYPE_WORDS = {
+    "int": "int", "i": "int", "num": "int", "whole": "int",
+    "float": "float", "f": "float", "dec": "float",
+    "str": "dyn", "s": "dyn", "string": "dyn", "text": "dyn",
+    "list": "dyn", "l": "dyn", "map": "dyn", "m": "dyn", "bool": "int",
+    "b": "int", "any": "dyn", "dyn": "dyn", "nil": "dyn",
+}
+ASSIGN_OPS = ("=", "+=", "-=", "*=", "/=")
+CMP_OPS = ("==", "!=", "<", "<=", ">=", ">")
+
+
+BUILTIN_NAMES = {
+    "p", "write", "println", "pr", "len", "str", "int", "num", "float",
+    "type", "ms", "split", "join", "upper", "lower", "trim", "sort",
+    "reverse", "push", "pop", "keys", "vals", "has", "del", "sum",
+    "min", "max", "abs", "sqrt", "floor", "ceil", "list", "map", "input",
+}
+
+
+class Parser:
+    def __init__(self, toks, fname):
+        self.t = toks
+        self.i = 0
+        self.fname = fname
+        # names the file defines, so "name value" at the start of a line
+        # can be read as a call
+        self.fns_seen = set()
+        for j, tok in enumerate(toks):
+            if tok[0] == "kw" and tok[1] == "f" and j + 1 < len(toks) and toks[j + 1][0] == "name":
+                self.fns_seen.add(toks[j + 1][1])
+
+    # -- helpers
+    def peek(self, k=0):
+        j = self.i + k
+        return self.t[j] if j < len(self.t) else self.t[-1]
+
+    def at(self, kind, val=None):
+        tok = self.peek()
+        return tok[0] == kind and (val is None or tok[1] == val)
+
+    def next(self):
+        tok = self.t[self.i]
+        if tok[0] != "eof":
+            self.i += 1
+        return tok
+
+    def accept(self, kind, val=None):
+        if self.at(kind, val):
+            return self.next()
+        return None
+
+    def expect(self, kind, val=None):
+        if self.at(kind, val):
+            return self.next()
+        tok = self.peek()
+        want = val if val else kind
+        got = tok[1] if tok[1] is not None else tok[0]
+        raise KyreError("expected %s, found %s" % (want, got), tok[2], self.fname)
+
+    def endline(self):
+        if self.accept("nl"):
+            return
+        if self.at("dedent") or self.at("eof"):
+            return
+        tok = self.peek()
+        raise KyreError("unexpected %s at the end of this line" % (tok[1] if tok[1] is not None else tok[0]),
+                        tok[2], self.fname)
+
+    # -- program
+    def program(self):
+        uses = []
+        stmts = []
+        while not self.at("eof"):
+            if self.at("nl") or self.at("dedent") or self.at("indent"):
+                self.next()
+                continue
+            s = self.stmt()
+            if s[0] == "use":
+                uses.append(s)
+            else:
+                stmts.append(s)
+        return uses, stmts
+
+    def stmt(self):
+        tok = self.peek()
+        if tok[0] == "kw":
+            v = tok[1]
+            if v == "f":
+                return self.func()
+            if v == "if":
+                return self.ifstmt()
+            if v == "while":
+                self.next()
+                cond = self.expr()
+                body = self.suite()
+                return ("while", cond, body, tok[2])
+            if v == "for":
+                self.next()
+                name = self.expect("name")[1]
+                self.expect("kw", "in")
+                it = self.expr()
+                body = self.suite()
+                return ("for", name, it, body, tok[2])
+            if v == "return":
+                self.next()
+                if self.at("nl") or self.at("eof") or self.at("dedent"):
+                    self.endline()
+                    return ("return", None, tok[2])
+                e = self.expr()
+                self.endline()
+                return ("return", e, tok[2])
+            if v == "break":
+                self.next()
+                self.endline()
+                return ("break", tok[2])
+            if v == "continue":
+                self.next()
+                self.endline()
+                return ("continue", tok[2])
+            if v == "use":
+                self.next()
+                t = self.next()
+                if t[0] not in ("name", "str"):
+                    raise KyreError("use needs a module name", tok[2], self.fname)
+                self.endline()
+                return ("use", t[1], tok[2])
+        return self.simple_stmt()
+
+    def simple_stmt(self):
+        """A call, an assignment, or a value on its own."""
+        tok = self.peek()
+        # "name value" or a bare name on its own line is a call when the name
+        # is a function or a builtin.   p "hi"   p   shout("x")
+        if tok[0] == "name" and (tok[1] in BUILTIN_NAMES or tok[1] in self.fns_seen):
+            nxt = self.peek(1)
+            is_assign = nxt[0] == "op" and nxt[1] in ASSIGN_OPS
+            is_paren = nxt[0] == "op" and nxt[1] == "("
+            if not is_assign and not is_paren:
+                self.next()
+                args = []
+                if not (self.at("nl") or self.at("eof") or self.at("dedent")):
+                    args.append(self.expr())
+                    while self.accept("op", ","):
+                        args.append(self.expr())
+                self.endline()
+                return ("expr", ("call", tok[1], args, tok[2]), tok[2])
+        return self.expr_stmt()
+
+    def func(self):
+        line = self.next()[2]
+        name = self.expect("name")[1]
+        self.expect("op", "(")
+        params = []
+        if not self.at("op", ")"):
+            while True:
+                pn = self.expect("name")[1]
+                pt = None
+                if self.accept("op", ":"):
+                    tt = self.expect("name")[1]
+                    if tt not in TYPE_WORDS:
+                        raise KyreError("unknown type %r (use int, float, str, list, map or any)" % tt,
+                                        line, self.fname)
+                    pt = TYPE_WORDS[tt]
+                params.append((pn, pt))
+                if not self.accept("op", ","):
+                    break
+        self.expect("op", ")")
+        ret = None
+        if self.accept("op", "->"):
+            rt = self.expect("name")[1]
+            if rt not in TYPE_WORDS:
+                raise KyreError("unknown type %r (use int, float, str, list, map or any)" % rt, line, self.fname)
+            ret = TYPE_WORDS[rt]
+        body = self.suite()
+        return ("func", name, params, body, line, ret)
+
+    def ifstmt(self):
+        line = self.next()[2]
+        branches = []
+        cond = self.expr()
+        branches.append((cond, self.suite()))
+        while self.at("kw", "elif"):
+            self.next()
+            c = self.expr()
+            branches.append((c, self.suite()))
+        els = None
+        if self.at("kw", "else"):
+            self.next()
+            els = self.suite()
+        return ("if", branches, els, line)
+
+    def suite(self):
+        if self.at("nl"):
+            self.next()
+            if not self.at("indent"):
+                raise KyreError("expected an indented block", self.peek()[2], self.fname)
+            self.next()
+            body = []
+            while not self.at("dedent") and not self.at("eof"):
+                if self.at("nl"):
+                    self.next()
+                    continue
+                body.append(self.stmt())
+            self.accept("dedent")
+            if not body:
+                raise KyreError("this block is empty", self.peek()[2], self.fname)
+            return body
+        if self.at("indent"):
+            self.next()
+            body = []
+            while not self.at("dedent") and not self.at("eof"):
+                if self.at("nl"):
+                    self.next()
+                    continue
+                body.append(self.stmt())
+            self.accept("dedent")
+            return body
+        return [self.inline_stmt()]
+
+    def inline_stmt(self):
+        tok = self.peek()
+        if tok[0] == "kw":
+            if tok[1] == "return":
+                self.next()
+                if self.at("nl") or self.at("eof"):
+                    self.endline()
+                    return ("return", None, tok[2])
+                e = self.expr()
+                self.endline()
+                return ("return", e, tok[2])
+            if tok[1] == "break":
+                self.next()
+                self.endline()
+                return ("break", tok[2])
+            if tok[1] == "continue":
+                self.next()
+                self.endline()
+                return ("continue", tok[2])
+        return self.simple_stmt()
+
+    def expr_stmt(self):
+        line = self.peek()[2]
+        e = self.expr()
+        if self.at("op") and self.peek()[1] in ASSIGN_OPS:
+            op = self.next()[1]
+            if e[0] not in ("name", "index"):
+                raise KyreError("the left side of = must be a name or an item", line, self.fname)
+            rhs = self.expr()
+            self.endline()
+            return ("assign", e, op, rhs, line)
+        self.endline()
+        return ("expr", e, line)
+
+    # -- expressions
+    def expr(self):
+        e = self.or_expr()
+        if self.at("kw", "if"):
+            line = self.next()[2]
+            c = self.or_expr()
+            self.expect("kw", "else")
+            b = self.expr()
+            return ("tern", e, c, b, line)
+        return e
+
+    def or_expr(self):
+        line = self.peek()[2]
+        a = self.and_expr()
+        while self.at("kw", "or"):
+            self.next()
+            a = ("or", a, self.and_expr(), line)
+        return a
+
+    def and_expr(self):
+        line = self.peek()[2]
+        a = self.not_expr()
+        while self.at("kw", "and"):
+            self.next()
+            a = ("and", a, self.not_expr(), line)
+        return a
+
+    def not_expr(self):
+        if self.at("kw", "not"):
+            line = self.next()[2]
+            return ("not", self.not_expr(), line)
+        return self.cmp_expr()
+
+    def cmp_expr(self):
+        line = self.peek()[2]
+        a = self.range_expr()
+        while (self.at("op") and self.peek()[1] in CMP_OPS) or self.at("kw", "in"):
+            op = self.next()[1]
+            b = self.range_expr()
+            a = ("cmp", op, a, b, line)
+        return a
+
+    def range_expr(self):
+        line = self.peek()[2]
+        a = self.add_expr()
+        if self.at("op", ".."):
+            self.next()
+            return ("range", a, self.add_expr(), line)
+        return a
+
+    def add_expr(self):
+        line = self.peek()[2]
+        a = self.mul_expr()
+        while self.at("op") and self.peek()[1] in ("+", "-"):
+            op = self.next()[1]
+            a = ("bin", op, a, self.mul_expr(), line)
+        return a
+
+    def mul_expr(self):
+        line = self.peek()[2]
+        a = self.pow_expr()
+        while self.at("op") and self.peek()[1] in ("*", "/", "//", "%"):
+            op = self.next()[1]
+            a = ("bin", op, a, self.pow_expr(), line)
+        return a
+
+    def pow_expr(self):
+        line = self.peek()[2]
+        a = self.unary()
+        if self.at("op", "**"):
+            self.next()
+            return ("bin", "**", a, self.unary(), line)
+        return a
+
+    def unary(self):
+        if self.at("op", "-"):
+            line = self.next()[2]
+            return ("neg", self.unary(), line)
+        if self.at("op", "+"):
+            self.next()
+            return self.unary()
+        return self.postfix()
+
+    def postfix(self):
+        e = self.atom()
+        while True:
+            if self.at("op", "("):
+                line = e[-1]
+                if e[0] != "name":
+                    raise KyreError("only a named function can be called", line, self.fname)
+                self.next()
+                args = []
+                if not self.at("op", ")"):
+                    while True:
+                        args.append(self.expr())
+                        if not self.accept("op", ","):
+                            break
+                self.expect("op", ")")
+                e = ("call", e[1], args, line)
+            elif self.at("op", "["):
+                line = e[-1]
+                self.next()
+                lo = self.add_expr()
+                if self.at("op", ".."):
+                    self.next()
+                    hi = self.expr()
+                    self.expect("op", "]")
+                    e = ("slice", e, lo, hi, line)
+                else:
+                    self.expect("op", "]")
+                    e = ("index", e, lo, line)
+            else:
+                return e
+
+    def atom(self):
+        tok = self.peek()
+        if tok[0] == "int":
+            self.next()
+            return ("num", int(tok[1]), False, tok[2])
+        if tok[0] == "flt":
+            self.next()
+            return ("num", float(tok[1]), True, tok[2])
+        if tok[0] == "str":
+            self.next()
+            parts = []
+            for kind, val in [(p[0], p[1]) for p in tok[1]]:
+                if kind == "lit":
+                    parts.append(("lit", val))
+                else:
+                    sub = Parser(lex(val if val.strip() else "nil", self.fname), self.fname)
+                    while sub.at("nl") or sub.at("indent") or sub.at("dedent"):
+                        sub.next()
+                    e = sub.expr()
+                    while sub.at("nl") or sub.at("dedent") or sub.at("eof"):
+                        if sub.at("eof"):
+                            break
+                        sub.next()
+                    if not sub.at("eof"):
+                        raise KyreError("cannot read the { } part of this string", tok[2], self.fname)
+                    parts.append(("expr", e))
+            return ("str", parts, tok[2])
+        if tok[0] == "name":
+            self.next()
+            return ("name", tok[1], tok[2])
+        if tok[0] == "kw":
+            if tok[1] == "true":
+                self.next()
+                return ("bool", 1, tok[2])
+            if tok[1] == "false":
+                self.next()
+                return ("bool", 0, tok[2])
+            if tok[1] == "nil":
+                self.next()
+                return ("nil", tok[2])
+            if tok[1] == "not":
+                self.next()
+                return ("not", self.not_expr(), tok[2])
+        if tok[0] == "op":
+            if tok[1] == "(":
+                self.next()
+                e = self.expr()
+                self.expect("op", ")")
+                return e
+            if tok[1] == "[":
+                self.next()
+                items = []
+                while not self.at("op", "]"):
+                    items.append(self.expr())
+                    if not self.accept("op", ","):
+                        break
+                    while self.at("nl"):
+                        self.next()
+                self.expect("op", "]")
+                return ("list", items, tok[2])
+            if tok[1] == "{":
+                self.next()
+                pairs = []
+                while not self.at("op", "}"):
+                    k = self.expr()
+                    self.expect("op", ":")
+                    v = self.expr()
+                    pairs.append((k, v))
+                    if not self.accept("op", ","):
+                        break
+                    while self.at("nl"):
+                        self.next()
+                self.expect("op", "}")
+                return ("map", pairs, tok[2])
+        got = tok[1] if tok[1] is not None else tok[0]
+        raise KyreError("expected a value, found %s" % got, tok[2], self.fname)
+
+
+# ---------------------------------------------------------------- types
+# Kyre is dynamic. The type pass below only finds the variables that always
+# hold a whole number or a float, so those become machine words in C. When the
+# pass is not sure, the variable stays KVal and every use is checked at run
+# time. A wrong guess can never change what a program does.
+
+INT, FLT, BOOL, DYN = "int", "float", "bool", "dyn"
+
+
+def is_num(t):
+    return t in (INT, FLT, BOOL)
+
+
+def num_kind(t):
+    """int, float, or None when the value is not a number."""
+    if t == FLT:
+        return FLT
+    if t in (INT, BOOL):
+        return INT
+    return None
+
+
+def join_t(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if a == b:
+        return a
+    if is_num(a) and is_num(b):
+        return FLT if FLT in (a, b) else INT
+    return DYN
+
+
+BUILTIN_RET = {
+    "p": DYN, "write": DYN, "println": DYN, "pr": DYN,
+    "len": INT, "str": DYN, "int": INT, "num": FLT, "float": FLT,
+    "type": DYN, "ms": FLT,
+    "split": DYN, "join": DYN, "upper": DYN, "lower": DYN, "trim": DYN,
+    "sort": DYN, "reverse": DYN, "push": DYN, "pop": DYN,
+    "keys": DYN, "vals": DYN, "has": BOOL, "del": DYN,
+    "sum": DYN, "min": DYN, "max": DYN, "abs": DYN,
+    "sqrt": FLT, "floor": INT, "ceil": INT,
+    "list": DYN, "map": DYN, "input": DYN, "in": INT,
+}
+
+
+class Program:
+    def __init__(self, main_file, uses, stmts, modules=None):
+        self.main_file = main_file
+        self.uses = uses
+        self.stmts = stmts
+        self.modules = modules or {}
+
+    def module_functions(self):
+        """Every function from every imported file, each one only once."""
+        seen = set()
+        out = []
+
+        def walk(p):
+            for sub in p.modules.values():
+                walk(sub)
+                for f in sub.local_funcs:
+                    if id(f) not in seen:
+                        seen.add(id(f))
+                        out.append(f)
+
+        walk(self)
+        return out
+
+    def split(self):
+        self.local_funcs = []
+        self.top = []
+        for s in self.stmts:
+            if s[0] == "func":
+                self.local_funcs.append(s)
+            else:
+                self.top.append(s)
+
+
+class Checker:
+    """Works out the type of every variable and every function result."""
+
+    def __init__(self, prog):
+        self.prog = prog
+        self.fns = {}
+        for f in prog.module_functions():
+            if f[1] in self.fns:
+                raise KyreError("function %r is defined twice by two imported files" % f[1], f[4], prog.main_file)
+            self.fns[f[1]] = f
+        for f in prog.local_funcs:
+            # a function in this file wins over an imported one with the same name
+            self.fns[f[1]] = f
+        self.psig = {}
+        self.rsig = {}
+        for name, f in self.fns.items():
+            ann = tuple(p[1] for p in f[2])
+            self.psig[name] = list(ann)
+            self.rsig[name] = f[5] if len(f) > 5 else None
+        self.gtypes = {}
+        self.module_consts = {}
+
+    def run(self):
+        for _ in range(8):
+            before = (dict(self.psig), dict(self.rsig))
+            self.gtypes = {}
+            self.top_env = dict(self.gtypes)
+            self.analyze(self.prog.top, self.top_env, None)
+            self.gtypes = dict(self.top_env)
+            for name, f in self.fns.items():
+                env = {}
+                for i, (pn, pt) in enumerate(f[2]):
+                    t = pt if pt else self.psig[name][i]
+                    env[pn] = t if t else DYN
+                self.cur_fn = name
+                self.analyze(f[3], env, name)
+            after = (dict(self.psig), dict(self.rsig))
+            if before == after:
+                break
+        return self
+
+    # env: name -> type. None value means "not known yet".
+    def analyze(self, body, env, fn, tail=False):
+        for _ in range(2):
+            for i, s in enumerate(body):
+                self.a_stmt(s, env, fn, tail and i == len(body) - 1)
+
+    def note(self, env, name, t):
+        env[name] = join_t(env.get(name), t if t is not None else DYN)
+
+    def a_stmt(self, s, env, fn, is_tail=False):
+        k = s[0]
+        if k == "assign":
+            tgt, op, rhs = s[1], s[2], s[3]
+            t = self.a_expr(rhs, env, fn)
+            if tgt[0] == "name":
+                n = tgt[1]
+                if op != "=":
+                    t = join_t(env.get(n), t)
+                    if env.get(n) is None:
+                        t = t if t is not None else DYN
+                self.note(env, n, t)
+            else:
+                self.a_expr(tgt[1], env, fn)
+                self.a_expr(tgt[2], env, fn)
+        elif k == "expr":
+            t = self.a_expr(s[1], env, fn)
+            if is_tail and fn:
+                # the last value in a function is the result of the function
+                self.rsig[fn] = join_t(self.rsig[fn], t if t is not None else DYN) if self.rsig[fn] else (t or DYN)
+        elif k == "return":
+            t = self.a_expr(s[1], env, fn) if s[1] is not None else None
+            if fn:
+                self.rsig[fn] = join_t(self.rsig[fn], t if t is not None else DYN) if self.rsig[fn] else t
+        elif k == "if":
+            for c, b in s[1]:
+                self.a_expr(c, env, fn)
+                self.analyze(b, env, fn, tail=is_tail)
+            if s[2]:
+                self.analyze(s[2], env, fn, tail=is_tail)
+        elif k == "while":
+            self.a_expr(s[1], env, fn)
+            self.analyze(s[2], env, fn)
+        elif k == "for":
+            it = s[2]
+            t = "dyn"
+            if it[0] == "range":
+                ta = self.a_expr(it[1], env, fn)
+                tb = self.a_expr(it[2], env, fn)
+                t = INT if (ta == INT and tb == INT) else DYN
+            else:
+                self.a_expr(it, env, fn)
+            self.note(env, s[1], t)
+            self.analyze(s[3], env, fn)
+
+    def a_expr(self, e, env, fn):
+        k = e[0]
+        if k == "num":
+            return FLT if e[2] else INT
+        if k == "bool":
+            return BOOL
+        if k == "nil":
+            return None
+        if k == "str":
+            for p in e[1]:
+                if p[0] == "expr":
+                    self.a_expr(p[1], env, fn)
+            return DYN
+        if k == "name":
+            if e[1] in env:
+                return env[e[1]]
+            if e[1] in self.gtypes:
+                return self.gtypes[e[1]]
+            raise KyreError("unknown name %r" % e[1], e[2], self.prog.main_file)
+        if k == "bin":
+            ta = self.a_expr(e[2], env, fn)
+            tb = self.a_expr(e[3], env, fn)
+            op = e[1]
+            if op == "**":
+                return DYN
+            if op in ("+", "-", "*") and ta == INT and tb == INT:
+                return INT
+            if op in ("+", "-", "*") and is_num(ta) and is_num(tb):
+                return FLT
+            if op == "/" and is_num(ta) and is_num(tb):
+                return FLT
+            if op in ("//", "%") and ta == INT and tb == INT:
+                return INT
+            return DYN
+        if k == "tern":
+            ta = self.a_expr(e[1], env, fn)
+            self.a_expr(e[2], env, fn)
+            tb = self.a_expr(e[3], env, fn)
+            return join_t(ta, tb)
+        if k == "neg":
+            t = self.a_expr(e[1], env, fn)
+            return t if is_num(t) else DYN
+        if k == "cmp":
+            self.a_expr(e[2], env, fn)
+            self.a_expr(e[3], env, fn)
+            return BOOL
+        if k == "and" or k == "or":
+            self.a_expr(e[1], env, fn)
+            self.a_expr(e[2], env, fn)
+            return BOOL
+        if k == "not":
+            self.a_expr(e[1], env, fn)
+            return BOOL
+        if k == "call":
+            name = e[1]
+            argts = [self.a_expr(a, env, fn) for a in e[2]]
+            if name in self.fns:
+                sig = self.psig[name]
+                for i, t in enumerate(argts):
+                    if i < len(sig) and t is not None:
+                        sig[i] = join_t(sig[i], t)
+                want = len(self.fns[name][2])
+                if len(e[2]) != want:
+                    raise KyreError("%s needs %d value%s, you gave %d" %
+                                    (name, want, "" if want == 1 else "s", len(e[2])), e[3], self.prog.main_file)
+                r = self.rsig.get(name)
+                return r if r is not None else None
+            if name in BUILTIN_RET:
+                if name in ("p", "write", "println", "pr"):
+                    return None
+                return BUILTIN_RET[name]
+            raise KyreError("unknown function %r" % name, e[3], self.prog.main_file)
+        if k == "index":
+            self.a_expr(e[1], env, fn)
+            self.a_expr(e[2], env, fn)
+            return DYN
+        if k == "slice":
+            self.a_expr(e[1], env, fn)
+            self.a_expr(e[2], env, fn)
+            self.a_expr(e[3], env, fn)
+            return DYN
+        if k == "range":
+            self.a_expr(e[1], env, fn)
+            self.a_expr(e[2], env, fn)
+            return DYN
+        if k == "list":
+            for x in e[1]:
+                self.a_expr(x, env, fn)
+            return DYN
+        if k == "map":
+            for a, b in e[1]:
+                self.a_expr(a, env, fn)
+                self.a_expr(b, env, fn)
+            return DYN
+        return DYN
+
+
+# ---------------------------------------------------------------- codegen
+
+def cstr(s):
+    out = ['"']
+    for ch in s:
+        o = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\r":
+            out.append("\\r")
+        elif 32 <= o < 127:
+            out.append(ch)
+        else:
+            out.append("".join("\\%03o" % b for b in ch.encode("utf-8")))
+    out.append('"')
+    return "".join(out)
+
+
+CTYPE = {INT: "long long", FLT: "double", BOOL: "long long", DYN: "KVal"}
+ZERO = {INT: "0", FLT: "0.0", BOOL: "0", DYN: "kx_nil()"}
+
+
+class Gen:
+    def __init__(self, prog, checker):
+        self.prog = prog
+        self.ck = checker
+        self.out = []
+        self.ind = 0
+        self.tmpn = 0
+        self.cur_types = {}
+        self.cur_fn = None
+        self.in_main = False
+
+    # -- output
+    def line(self, s=""):
+        self.out.append("  " * self.ind + s)
+
+    def tmp(self):
+        self.tmpn += 1
+        return "_t%d" % self.tmpn
+
+    # -- names
+    def vname(self, name, line):
+        if self.in_main:
+            if name in self.ck.gtypes:
+                return "g_" + name
+            raise KyreError("unknown name %r" % name, line, self.prog.main_file)
+        if name in self.cur_types:
+            return "v_" + name
+        if name in self.ck.gtypes:
+            return "g_" + name
+        raise KyreError("unknown name %r" % name, line, self.prog.main_file)
+
+    def vtype(self, name):
+        if not self.in_main and name in self.cur_types:
+            return self.cur_types[name]
+        return self.ck.gtypes.get(name, DYN)
+
+    # -- coercion
+    def coerce(self, code, ft, tt, line):
+        ft = ft or DYN
+        tt = tt or DYN
+        if ft == tt:
+            return code
+        if tt == INT:
+            if ft in (FLT, BOOL):
+                return "(long long)(%s)" % code
+            return "kx_as_int(%s, %d)" % (code, line)
+        if tt == BOOL:
+            if ft in (INT, BOOL):
+                return "((%s) != 0)" % code
+            if ft == FLT:
+                return "((%s) != 0.0)" % code
+            return "kx_truth(%s)" % code
+        if tt == FLT:
+            if ft in (INT, BOOL):
+                return "(double)(%s)" % code
+            return "kx_as_flt(%s, %d)" % (code, line)
+        if ft == INT:
+            return "kx_int(%s)" % code
+        if ft == BOOL:
+            return "kx_bool(%s)" % code
+        if ft == FLT:
+            return "kx_flt(%s)" % code
+        return code
+
+    def as_dyn(self, code, t, line):
+        return self.coerce(code, t, DYN, line)
+
+    def cond_int(self, e):
+        """A C value that is true or false, with no boxing where possible."""
+        k = e[0]
+        if k == "cmp":
+            op = e[1]
+            if op == "in":
+                cc, tc = self.gen(e[2])
+                cn, tn = self.gen(e[3])
+                return "kx_truth(kx_contains(%s, %s, %d))" % (
+                    self.as_dyn(cn, tn, e[4]), self.as_dyn(cc, tc, e[4]), e[4])
+            ca, ta = self.gen(e[2])
+            cb, tb = self.gen(e[3])
+            if ta == INT and tb == INT:
+                return "((%s) %s (%s))" % (ca, op, cb)
+            if is_num(ta) and is_num(tb):
+                return "((%s) %s (%s))" % (self.coerce(ca, ta, FLT, e[4]), op,
+                                          self.coerce(cb, tb, FLT, e[4]))
+            fn = {"==": "kx_eq", "!=": "kx_ne", "<": "kx_lt", "<=": "kx_le",
+                  ">": "kx_gt", ">=": "kx_ge"}[op]
+            return "%s(%s, %s)" % (fn, self.as_dyn(ca, ta, e[4]), self.as_dyn(cb, tb, e[4]))
+        if k == "and":
+            return "((%s) && (%s))" % (self.cond_int(e[1]), self.cond_int(e[2]))
+        if k == "or":
+            return "((%s) || (%s))" % (self.cond_int(e[1]), self.cond_int(e[2]))
+        if k == "not":
+            return "(!(%s))" % self.cond_int(e[1])
+        c, t = self.gen(e)
+        if t in (INT, BOOL):
+            return "((%s) != 0)" % c
+        if t == FLT:
+            return "((%s) != 0.0)" % c
+        return "kx_truth(%s)" % c
+
+    def cond(self, e):
+        return "(%s)" % self.cond_int(e)
+
+    # -- arithmetic used by both expressions and +=
+    def arith(self, op, ca, ta, cb, tb, line):
+        ta = ta or DYN
+        tb = tb or DYN
+        ka, kb = num_kind(ta), num_kind(tb)
+        if ka and kb:
+            if op in ("+", "-", "*"):
+                if ka == FLT or kb == FLT:
+                    return "(%s %s %s)" % (self.coerce(ca, ta, FLT, line), op,
+                                           self.coerce(cb, tb, FLT, line)), FLT
+                return "((%s) %s (%s))" % (ca, op, cb), INT
+            if op == "/" and ka == INT and kb == INT:
+                return "kx_fdiv_i(%s, %s, %d)" % (ca, cb, line), FLT
+            if op == "/":
+                return "kx_fdiv_d(%s, %s, %d)" % (
+                    self.coerce(ca, ta, FLT, line), self.coerce(cb, tb, FLT, line), line), FLT
+            if op == "//" and ka == INT and kb == INT:
+                return "kx_idiv_i(%s, %s, %d)" % (ca, cb, line), INT
+            if op == "%" and ka == INT and kb == INT:
+                return "kx_imod_i(%s, %s, %d)" % (ca, cb, line), INT
+        da = self.as_dyn(ca, ta, line)
+        db = self.as_dyn(cb, tb, line)
+        fn = {"+": "kx_add", "-": "kx_sub", "*": "kx_mul", "/": "kx_div",
+              "//": "kx_idiv", "%": "kx_mod", "**": "kx_pow"}[op]
+        return "%s(%s, %s, %d)" % (fn, da, db, line), DYN
+
+    # -- statements
+    def gen_block(self, body):
+        self.ind += 1
+        for s in body:
+            self.gen_stmt(s)
+        self.ind -= 1
+
+    def gen_stmt(self, s):
+        k = s[0]
+        if k == "expr":
+            c, t = self.gen(s[1])
+            self.line("%s;" % c)
+        elif k == "assign":
+            self.gen_assign(s[1], s[2], s[3], s[4])
+        elif k == "return":
+            self.gen_return(s)
+        elif k == "break":
+            self.line("break;")
+        elif k == "continue":
+            self.line("continue;")
+        elif k == "if":
+            first = True
+            for cond, body in s[1]:
+                cc = self.cond(cond)
+                self.line(("if (%s) {" if first else "} else if (%s) {") % cc)
+                first = False
+                self.gen_block(body)
+            if s[2] is not None:
+                self.line("} else {")
+                self.gen_block(s[2])
+            self.line("}")
+        elif k == "while":
+            self.line("while (%s) {" % self.cond(s[1]))
+            self.gen_block(s[2])
+            self.line("}")
+        elif k == "for":
+            self.gen_for(s)
+        elif k == "func":
+            pass
+        else:
+            raise KyreError("cannot compile %r" % (k,), None, self.prog.main_file)
+
+    def rtype(self):
+        if self.in_main:
+            return DYN
+        t = self.ck.rsig.get(self.cur_fn)
+        return t if t else DYN
+
+    def gen_return(self, s):
+        rt = self.rtype()
+        if s[1] is None:
+            self.line("return %s;" % ("kx_nil()" if rt == DYN else ZERO[rt]))
+            return
+        c, t = self.gen(s[1])
+        self.line("return %s;" % self.coerce(c, t, rt, s[2]))
+
+    def gen_assign(self, tgt, op, rhs, line):
+        cr, tr = self.gen(rhs)
+        if tgt[0] == "name":
+            name = tgt[1]
+            v = self.vname(name, line)
+            lt = self.vtype(name)
+            code = self.coerce(cr, tr, lt, line)
+            if op == "=":
+                self.line("%s = %s;" % (v, code))
+            else:
+                ac, at = self.arith(op[0], v, lt, code, tr, line)
+                self.line("%s = %s;" % (v, self.coerce(ac, at, lt, line)))
+            return
+        # item assignment: obj[i] = value
+        co, to = self.gen(tgt[1])
+        ci, ti = self.gen(tgt[2])
+        vo = self.tmp()
+        vi = self.tmp()
+        self.line("{")
+        self.ind += 1
+        self.line("KVal %s = %s;" % (vo, self.as_dyn(co, to, line)))
+        self.line("KVal %s = %s;" % (vi, self.as_dyn(ci, ti, line)))
+        if op == "=":
+            self.line("kx_index_set(%s, %s, %s, %d);" % (vo, vi, self.as_dyn(cr, tr, line), line))
+        else:
+            self.line("kx_index_set(%s, %s, %s, %d);" % (
+                vo, vi,
+                self.as_dyn(self.arith(op[0],
+                                       "kx_index(%s, %s, %d)" % (vo, vi, line), DYN,
+                                       cr, tr, line)[0], DYN, line),
+                line))
+        self.ind -= 1
+        self.line("}")
+
+    def gen_for(self, s):
+        name, it, body, line = s[1], s[2], s[3], s[4]
+        v = self.vname(name, line)
+        vt = self.vtype(name)
+        if it[0] == "range":
+            ca, ta = self.gen(it[1])
+            cb, tb = self.gen(it[2])
+            if ta == INT and tb == INT:
+                iv = self.tmp()
+                self.line("for (long long %s = %s; %s < %s; %s++) {" % (iv, ca, iv, cb, iv))
+                self.ind += 1
+                self.line("%s %s = %s;" % (CTYPE[vt], v, self.coerce(iv, INT, vt, line)))
+                for st in body:
+                    self.gen_stmt(st)
+                self.ind -= 1
+                self.line("}")
+                return
+        cv, tv = self.gen(it)
+        lst = self.tmp()
+        ix = self.tmp()
+        self.line("{")
+        self.ind += 1
+        self.line("KVal %s = kx_iter_list(%s, %d);" % (lst, self.as_dyn(cv, tv, line), line))
+        self.line("for (long long %s = 0; %s < %s.u.l->n; %s++) {" % (ix, ix, lst, ix))
+        self.ind += 1
+        self.line("%s %s = %s;" % (CTYPE[vt], v, self.coerce("%s.u.l->a[%s]" % (lst, ix), DYN, vt, line)))
+        for st in body:
+            self.gen_stmt(st)
+        self.ind -= 1
+        self.line("}")
+        self.ind -= 1
+        self.line("}")
+
+    # -- expressions
+    def gen(self, e):
+        k = e[0]
+        if k == "num":
+            if e[2]:
+                return "%.17g" % e[1], FLT
+            return "%dLL" % e[1], INT
+        if k == "bool":
+            return ("1LL" if e[1] else "0LL"), BOOL
+        if k == "nil":
+            return "kx_nil()", DYN
+        if k == "str":
+            parts = e[1]
+            if not parts:
+                return "kx_str(\"\")", DYN
+            if len(parts) == 1 and parts[0][0] == "lit":
+                return "kx_str(%s)" % cstr(parts[0][1]), DYN
+            if all(p[0] == "lit" for p in parts):
+                return "kx_str(%s)" % cstr("".join(p[1] for p in parts)), DYN
+            args = []
+            for p in parts:
+                if p[0] == "lit":
+                    args.append("kx_str(%s)" % cstr(p[1]))
+                else:
+                    c, t = self.gen(p[1])
+                    args.append(self.as_dyn(c, t, e[2]))
+            return "kx_concat(%d, %s)" % (len(args), ", ".join(args)), DYN
+        if k == "name":
+            return self.vname(e[1], e[2]), self.vtype(e[1])
+        if k == "bin":
+            ca, ta = self.gen(e[2])
+            cb, tb = self.gen(e[3])
+            return self.arith(e[1], ca, ta, cb, tb, e[4])
+        if k == "neg":
+            c, t = self.gen(e[1])
+            if t == INT:
+                return "(-(%s))" % c, INT
+            if t == FLT:
+                return "(-(%s))" % c, FLT
+            return "kx_neg(%s, %d)" % (c, e[2]), DYN
+        if k in ("cmp", "and", "or", "not"):
+            return self.cond_int(e), BOOL
+        if k == "tern":
+            ca, ta = self.gen(e[1])
+            cc = self.cond(e[2])
+            cb, tb = self.gen(e[3])
+            t = join_t(ta, tb)
+            if t in (INT, BOOL):
+                return "((%s) ? (%s) : (%s))" % (
+                    cc, self.coerce(ca, ta, INT, e[4]), self.coerce(cb, tb, INT, e[4])), INT
+            if t == FLT:
+                return "((%s) ? (%s) : (%s))" % (
+                    cc, self.coerce(ca, ta, FLT, e[4]), self.coerce(cb, tb, FLT, e[4])), FLT
+            return "((%s) ? (%s) : (%s))" % (
+                cc, self.as_dyn(ca, ta, e[4]), self.as_dyn(cb, tb, e[4])), DYN
+        if k == "index":
+            co, to = self.gen(e[1])
+            ci, ti = self.gen(e[2])
+            return "kx_index(%s, %s, %d)" % (self.as_dyn(co, to, e[3]), self.as_dyn(ci, ti, e[3]), e[3]), DYN
+        if k == "slice":
+            co, to = self.gen(e[1])
+            ca, ta = self.gen(e[2])
+            cb, tb = self.gen(e[3])
+            return "kx_slice(%s, %s, %s, %d)" % (
+                self.as_dyn(co, to, e[4]),
+                self.coerce(ca, ta or DYN, INT, e[4]),
+                self.coerce(cb, tb or DYN, INT, e[4]), e[4]), DYN
+        if k == "range":
+            ca, ta = self.gen(e[1])
+            cb, tb = self.gen(e[2])
+            return "kx_range(%s, %s, %d)" % (
+                self.coerce(ca, ta or DYN, INT, e[3]),
+                self.coerce(cb, tb or DYN, INT, e[3]), e[3]), DYN
+        if k == "list":
+            if not e[1]:
+                return "kx_list_of(0)", DYN
+            items = []
+            for x in e[1]:
+                c, t = self.gen(x)
+                items.append(self.as_dyn(c, t, e[2]))
+            return "kx_list_of(%d, %s)" % (len(items), ", ".join(items)), DYN
+        if k == "map":
+            if not e[1]:
+                return "kx_map_of(0)", DYN
+            args = []
+            for a, b in e[1]:
+                ca, ta = self.gen(a)
+                cb, tb = self.gen(b)
+                args.append(self.as_dyn(ca, ta, e[2]))
+                args.append(self.as_dyn(cb, tb, e[2]))
+            return "kx_map_of(%d, %s)" % (len(e[1]), ", ".join(args)), DYN
+        if k == "call":
+            return self.gen_call(e)
+        raise KyreError("cannot compile this value", e[-1] if isinstance(e[-1], int) else None,
+                        self.prog.main_file)
+
+    def gen_call(self, e):
+        name = e[1]
+        line = e[3]
+        args = []
+        types = []
+        for a in e[2]:
+            c, t = self.gen(a)
+            args.append(c)
+            types.append(t)
+        if name in self.ck.fns:
+            fn = self.ck.fns[name]
+            want = [t if t else (self.ck.psig[name][i] if i < len(self.ck.psig[name]) else DYN)
+                    for i, (pn, t) in enumerate(fn[2])]
+            call_args = [self.coerce(args[i], types[i] or DYN, want[i] or DYN, line)
+                         for i in range(len(args))]
+            rt = self.ck.rsig.get(name) or DYN
+            return "u_%s(%s)" % (name, ", ".join(call_args)), rt
+        d = [self.as_dyn(args[i], types[i] or DYN, line) for i in range(len(args))]
+
+        def need(n):
+            if len(args) != n:
+                raise KyreError("%s needs %d value%s, you gave %d" %
+                                (name, n, "" if n == 1 else "s", len(args)), line, self.prog.main_file)
+
+        if name in ("p", "println", "pr"):
+            if not args:
+                return "(kx_ln(), kx_nil())", DYN
+            return "(kx_println(%d, %s), kx_nil())" % (len(d), ", ".join(d)), DYN
+        if name == "write":
+            return "(kx_write(%d, %s), kx_nil())" % (len(d), ", ".join(d)), DYN
+        if name == "len":
+            need(1)
+            return "kx_len_i(%s, %d)" % (d[0], line), INT
+        if name == "str":
+            need(1)
+            return "kx_str_val(%s)" % d[0], DYN
+        if name == "int":
+            need(1)
+            return "kx_int_i(%s, %d)" % (d[0], line), INT
+        if name in ("num", "float"):
+            need(1)
+            return "kx_flt_d(%s, %d)" % (d[0], line), FLT
+        if name == "type":
+            need(1)
+            return "kx_type(%s)" % d[0], DYN
+        if name == "ms":
+            need(0)
+            return "kx_ms()", FLT
+        if name == "split":
+            if len(args) == 1:
+                return "kx_split(%s, kx_str(\"\"), %d)" % (d[0], line), DYN
+            need(2)
+            return "kx_split(%s, %s, %d)" % (d[0], d[1], line), DYN
+        if name == "join":
+            need(2)
+            return "kx_join(%s, %s, %d)" % (d[0], d[1], line), DYN
+        if name == "upper":
+            need(1)
+            return "kx_upper(%s, %d)" % (d[0], line), DYN
+        if name == "lower":
+            need(1)
+            return "kx_lower(%s, %d)" % (d[0], line), DYN
+        if name == "trim":
+            need(1)
+            return "kx_trim(%s, %d)" % (d[0], line), DYN
+        if name == "sort":
+            need(1)
+            return "kx_sort(%s, %d)" % (d[0], line), DYN
+        if name == "reverse":
+            need(1)
+            return "kx_reverse(%s, %d)" % (d[0], line), DYN
+        if name == "push":
+            need(2)
+            return "kx_push(%s, %s, %d)" % (d[0], d[1], line), DYN
+        if name == "pop":
+            need(1)
+            return "kx_pop(%s, %d)" % (d[0], line), DYN
+        if name == "keys":
+            need(1)
+            return "kx_keys(%s, %d)" % (d[0], line), DYN
+        if name == "vals":
+            need(1)
+            return "kx_vals(%s, %d)" % (d[0], line), DYN
+        if name == "has":
+            need(2)
+            return "kx_truth(kx_has(%s, %s, %d))" % (d[0], d[1], line), BOOL
+        if name == "del":
+            need(2)
+            return "kx_del(%s, %s, %d)" % (d[0], d[1], line), DYN
+        if name == "sum":
+            need(1)
+            return "kx_sum(%s, %d)" % (d[0], line), DYN
+        if name == "min":
+            need(2)
+            return "kx_min(%s, %s, %d)" % (d[0], d[1], line), DYN
+        if name == "max":
+            need(2)
+            return "kx_max(%s, %s, %d)" % (d[0], d[1], line), DYN
+        if name == "abs":
+            need(1)
+            return "kx_abs(%s, %d)" % (d[0], line), DYN
+        if name == "sqrt":
+            need(1)
+            return "kx_sqrt_f(%s, %d)" % (d[0], line), FLT
+        if name == "floor":
+            need(1)
+            return "kx_floor_i(%s, %d)" % (d[0], line), INT
+        if name == "ceil":
+            need(1)
+            return "kx_ceil_i(%s, %d)" % (d[0], line), INT
+        if name == "list":
+            return "kx_list_of(%d, %s)" % (len(d), ", ".join(d) if d else ""), DYN
+        if name == "map":
+            return "kx_map_of(%d, %s)" % (len(d), ", ".join(d) if d else ""), DYN
+        if name == "input":
+            return "kx_input(%s)" % (d[0] if d else "kx_nil()"), DYN
+        raise KyreError("unknown function %r" % name, line, self.prog.main_file)
+
+    # -- whole program
+    def run(self):
+        self.line('#include "kyrert.h"')
+        self.line("")
+        for g, t in self.ck.gtypes.items():
+            self.line("static %s g_%s;" % (CTYPE[t], g))
+        if self.ck.gtypes:
+            self.line("")
+        for name, f in self.ck.fns.items():
+            rt = self.ck.rsig.get(name) or DYN
+            ps = []
+            for i, (pn, pt) in enumerate(f[2]):
+                t = pt if pt else (self.ck.psig[name][i] if i < len(self.ck.psig[name]) else DYN)
+                ps.append("%s v_%s" % (CTYPE[t or DYN], pn))
+            self.line("static %s u_%s(%s);" % (CTYPE[rt], name, ", ".join(ps)))
+        if self.ck.fns:
+            self.line("")
+        for name, f in self.ck.fns.items():
+            self.gen_func(name, f)
+            self.line("")
+        self.gen_main()
+        return "\n".join(self.out) + "\n"
+
+    def func_ret_ann(self, f):
+        return f[5] if len(f) > 5 else None
+
+    def gen_func(self, name, f):
+        cur = self.ck
+        env = {}
+        ptypes = []
+        pnames = [p[0] for p in f[2]]
+        for i, (pn, pt) in enumerate(f[2]):
+            t = pt if pt else (cur.psig[name][i] if i < len(cur.psig[name]) else None)
+            t = t or DYN
+            ptypes.append(t)
+            env[pn] = t
+        # Work out local types with the signatures held still, so the C
+        # prototypes above always match the C below.
+        saved_p, saved_r = dict(cur.psig), dict(cur.rsig)
+        cur.analyze(f[3], env, name, tail=True)
+        cur.psig, cur.rsig = saved_p, saved_r
+        for i, pn in enumerate(pnames):
+            env[pn] = ptypes[i]
+        locals_t = {k: v for k, v in env.items() if k not in pnames}
+        self.cur_types = env
+        self.cur_fn = name
+        self.in_main = False
+        rt = self.rtype()
+        ps = []
+        for i, (pn, pt) in enumerate(f[2]):
+            t = pt if pt else (cur.psig[name][i] if i < len(cur.psig[name]) else DYN)
+            ps.append("%s v_%s" % (CTYPE[t or DYN], pn))
+        self.line("static %s u_%s(%s) {" % (CTYPE[rt], name, ", ".join(ps)))
+        self.ind += 1
+        for k, t in locals_t.items():
+            self.line("%s v_%s = %s;" % (CTYPE[t], k, ZERO[t]))
+        self.gen_body_tail(f[3], rt)
+        self.line("return %s;" % ZERO[rt])
+        self.ind -= 1
+        self.line("}")
+
+    def gen_body_tail(self, body, rt):
+        for s in body[:-1]:
+            self.gen_stmt(s)
+        self.gen_tail(body[-1], rt)
+
+    def gen_tail(self, s, rt):
+        """The last statement of a function gives back the result."""
+        if s[0] == "expr":
+            c, t = self.gen(s[1])
+            self.line("return %s;" % self.coerce(c, t, rt, s[2]))
+            return
+        if s[0] == "return":
+            self.gen_return(s)
+            return
+        if s[0] == "if":
+            first = True
+            for cond, body in s[1]:
+                self.line(("if (%s) {" if first else "} else if (%s) {") % self.cond(cond))
+                first = False
+                self.ind += 1
+                self.gen_body_tail(body, rt)
+                self.ind -= 1
+            self.line("} else {")
+            self.ind += 1
+            if s[2]:
+                self.gen_body_tail(s[2], rt)
+            else:
+                self.line("return %s;" % ZERO[rt])
+            self.ind -= 1
+            self.line("}")
+            return
+        self.gen_stmt(s)
+        self.line("return %s;" % ZERO[rt])
+
+    def gen_main(self):
+        self.in_main = True
+        self.cur_types = dict(self.ck.gtypes)
+        self.cur_fn = None
+        self.line("int main(void) {")
+        self.ind += 1
+        for s in self.prog.top:
+            self.gen_stmt(s)
+        self.line("fflush(stdout);")
+        self.line("return 0;")
+        self.ind -= 1
+        self.line("}")
+
+
+# ---------------------------------------------------------------- driver
+
+def read_source(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+def parse_file(path):
+    src = read_source(path)
+    toks = lex(src, path)
+    uses, stmts = Parser(toks, path).program()
+    prog = Program(path, uses, stmts)
+    prog.split()
+    return prog
+
+
+def find_module(name, base_dir):
+    """Find the file for `use name`."""
+    if name.endswith(".kyre") or name.endswith(".duk"):
+        cands = [os.path.join(base_dir, name)]
+    else:
+        dirs = [base_dir, LIB_DIR]
+        dirs += [p for p in os.environ.get("KYRE_PATH", "").split(os.pathsep) if p]
+        cands = []
+        for d in dirs:
+            cands.append(os.path.join(d, name + ".kyre"))
+            cands.append(os.path.join(d, name + ".duk"))
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def compile_file(path):
+    """Read the file and every file it uses, then make the C code."""
+    loaded = {}
+    loading = []
+
+    def load(p):
+        real = os.path.realpath(p)
+        if real in loading:
+            raise KyreError("these files use each other in a loop: %s" % " -> ".join(
+                os.path.basename(x) for x in loading[loading.index(real):] + [real]), 1, p)
+        if real in loaded:
+            return loaded[real]
+        prog = parse_file(p)
+        loaded[real] = prog
+        loading.append(real)
+        for u in prog.uses:
+            name = u[1]
+            where = find_module(name, os.path.dirname(os.path.abspath(p)))
+            if where is None:
+                raise KyreError("cannot find module %r: looked for %s.kyre next to the file and in %s" %
+                                (name, name, LIB_DIR), u[2], p)
+            prog.modules[name] = load(where)
+        loading.pop()
+        return prog
+
+    root = load(path)
+    checker = Checker(root).run()
+    return Gen(root, checker).run()
+
+
+def build(src_path, out_path=None):
+    csrc = compile_file(src_path)
+    os.makedirs(CACHE_ROOT, exist_ok=True)
+    key = hashlib.sha256(
+        (VERSION + csrc + read_source(os.path.join(RT_DIR, "kyrert.h"))).encode("utf-8")
+    ).hexdigest()[:16]
+    work = os.path.join(CACHE_ROOT, key)
+    os.makedirs(work, exist_ok=True)
+    cpath = os.path.join(work, "prog.c")
+    with open(cpath, "w", encoding="utf-8") as fh:
+        fh.write(csrc)
+    binary = out_path or os.path.join(work, "prog")
+    cmd = [CC] + CFLAGS + ["-I", RT_DIR, cpath, "-o", binary, "-lm"]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 and "-march=native" in cmd:
+        # this machine's C compiler said no to native tuning; build plainly
+        cmd = [c for c in cmd if c != "-march=native"]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise KyreError("the C compiler failed:\n" + res.stderr.strip(), None, src_path)
+    return binary
+
+
+def usage():
+    return """kyre %s -- a coding language built for AI, by Hudson Dukette.
+
+usage:
+  kyre FILE                 compile and run a .kyre file
+  kyre run FILE [ARGS..]    the same thing
+  kyre build FILE [-o OUT]  compile to a binary
+  kyre check FILE           check the file, build nothing
+  kyre emit FILE            print the C code Kyre makes
+  kyre test                 run the test suite
+  kyre --version            print the version
+""" % VERSION
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.stderr.write(usage())
+        return 2
+    a = argv[1]
+    if a in ("-h", "--help", "help"):
+        sys.stdout.write(usage())
+        return 0
+    if a in ("--version", "-v", "version"):
+        sys.stdout.write("kyre %s\n" % VERSION)
+        return 0
+    if a == "test":
+        runner = os.path.join(HERE, "tests", "run_tests.py")
+        return subprocess.call([sys.executable, runner] + argv[2:])
+    cmd = "run"
+    if a in ("run", "build", "check", "emit"):
+        cmd = a
+        argv = argv[1:]
+        if len(argv) < 2:
+            sys.stderr.write("kyre: error: %s needs a file\n" % cmd)
+            return 2
+        src = argv[1]
+    else:
+        src = a
+    if not os.path.exists(src):
+        sys.stderr.write("kyre: error: no such file: %s\n" % src)
+        return 2
+    try:
+        if cmd == "check":
+            compile_file(src)
+            return 0
+        if cmd == "emit":
+            sys.stdout.write(compile_file(src))
+            return 0
+        if cmd == "build":
+            out = None
+            rest = argv[2:]
+            if rest and rest[0] == "-o":
+                if len(rest) < 2:
+                    sys.stderr.write("kyre: error: -o needs a name\n")
+                    return 2
+                out = rest[1]
+            binary = build(src, out)
+            if out is None:
+                pass
+            return 0
+        binary = build(src)
+        return subprocess.call([binary] + argv[2:])
+    except KyreError as e:
+        sys.stderr.write(e.render() + "\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+
+def cli():
+    sys.exit(main(sys.argv))

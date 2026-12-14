@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+# Kyre, the real command. It runs the compiler in kyre.py.
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from kyre import main
+sys.exit(main(sys.argv))

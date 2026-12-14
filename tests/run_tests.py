@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+# Kyre test suite. Run with: ./kyre test
+#
+# Every case is compiled and run for real. A case passes when the output
+# matches exactly. Error cases must stop with code 1 and name the line.
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.dont_write_bytecode = True
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader("kyrec", os.path.join(ROOT, "kyre.py"))
+    spec = importlib.util.spec_from_loader("kyrec", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+kyrec = load()
+
+CASES = [
+    # -- the very small stuff
+    ("hello", 'p "hello"\n', "hello\n"),
+    ("print_many", 'p "a", 1, true\n', "a 1 true\n"),
+    ("print_blank", 'p "a"\np\np "b"\n', "a\n\nb\n"),
+    ("write", 'write "a"\nwrite "b"\np\n', "ab\n"),
+    ("comment", '# nothing happens\np "ok"  # here too\n', "ok\n"),
+    ("numbers", "p 1 + 2 * 3\n", "7\n"),
+    ("power", "p 2 ** 10\n", "1024\n"),
+    ("neg_power", "p 2 ** -1\n", "0.5\n"),
+    ("whole_division", "p 7 // 2\n", "3\n"),
+    ("float_division", "p 7 / 2\n", "3.5\n"),
+    ("modulo", "p 7 % 3\n", "1\n"),
+    ("modulo_negative", "p -7 % 3\n", "2\n"),
+    ("whole_division_negative", "p -7 // 2\n", "-4\n"),
+    ("float_print", "p 0.1 + 0.2\n", "0.30000000000000004\n"),
+    ("float_whole", "p 3 / 1\n", "3.0\n"),
+    ("unary_minus", "p -3 + 10\n", "7\n"),
+    ("bool_math", "p 1 < 2, 2 < 1, 1 == 1, 1 != 1\n", "true false true false\n"),
+    ("and_or_not", "p true and false, true or false, not true\n", "false true false\n"),
+
+    # -- variables
+    ("assign", "x = 1\nx = x + 1\np x\n", "2\n"),
+    ("add_assign", "x = 10\nx += 5\nx -= 3\nx *= 2\np x\n", "24\n"),
+    ("mixed_types", "x = 1\nx = x + 0.5\np x\n", "1.5\n"),
+    ("name_after_change", "s = 0\nfor i in 0..5\n  s += i\np s\n", "10\n"),
+
+    # -- strings
+    ("string_join", 'p "ab" + "cd"\n', "abcd\n"),
+    ("string_number", 'p "n=" + 5\n', "n=5\n"),
+    ("interp", 'n = 3\np "n is {n} and twice is {n * 2}"\n', "n is 3 and twice is 6\n"),
+    ("interp_nested", 'm = {"a": 1}\np "a -> {m[\\"a\\"]}"\n', "a -> 1\n"),
+    ("string_len", 'p len("hello")\n', "5\n"),
+    ("string_index", 'p "hello"[1]\n', "e\n"),
+    ("string_slice", 'p "hello"[1..3]\n', "el\n"),
+    ("string_upper", 'p upper("abc"), lower("ABC")\n', "ABC abc\n"),
+    ("string_trim", 'p trim("  pad  ")\n', "pad\n"),
+    ("string_split", 'p split("a,b", ",")\n', '["a", "b"]\n'),
+    ("string_split_space", 'p split("a  b   c")\n', '["a", "b", "c"]\n'),
+    ("string_join_list", 'p join(["a", "b", "c"], "-")\n', "a-b-c\n"),
+    ("string_escapes", 'p "tab\\there"\np "line"\n', "tab\there\nline\n"),
+    ("string_in", 'p "ell" in "hello", "z" in "hello"\n', "true false\n"),
+
+    # -- lists
+    ("list_print", "p [1, 2, 3]\n", "[1, 2, 3]\n"),
+    ("list_index", "l = [10, 20, 30]\np l[1]\n", "20\n"),
+    ("list_negative", "l = [10, 20, 30]\np l[-1]\n", "30\n"),
+    ("list_set", "l = [1, 2, 3]\nl[1] = 9\np l\n", "[1, 9, 3]\n"),
+    ("list_add", "l = [1, 2]\np l + [3]\n", "[1, 2, 3]\n"),
+    ("list_push_pop", "l = [1]\npush(l, 2)\npush(l, 3)\nlast = pop(l)\np l, last\n", "[1, 2] 3\n"),
+    ("list_sum", "p sum([1, 2, 3.5])\n", "6.5\n"),
+    ("list_sort", "l = [3, 1, 2]\np sort(l)\n", "[1, 2, 3]\n"),
+    ("list_sort_strings", 'p sort(["b", "a", "c"])\n', '["a", "b", "c"]\n'),
+    ("list_reverse", "p reverse([1, 2, 3])\n", "[3, 2, 1]\n"),
+    ("list_slice", "p [1, 2, 3, 4][1..3]\n", "[2, 3]\n"),
+    ("list_in", "p 2 in [1, 2], 5 in [1, 2]\n", "true false\n"),
+    ("list_nested", "p [[1, 2], [3]][0][1]\n", "2\n"),
+    ("list_len", "p len([1, 2, 3, 4])\n", "4\n"),
+
+    # -- maps
+    ("map_print", 'p {"b": 2, "a": 1}\n', '{a: 1, b: 2}\n'),
+    ("map_get", 'm = {"a": 1}\np m["a"]\n', "1\n"),
+    ("map_missing", 'm = {"a": 1}\np m["z"]\n', "nil\n"),
+    ("map_set", 'm = {}\nm["k"] = 7\nm["k"] += 1\np m["k"]\n', "8\n"),
+    ("map_has", 'm = {"a": 1}\np has(m, "a"), has(m, "b"), "a" in m\n', "true false true\n"),
+    ("map_keys", 'm = {"b": 2, "a": 1}\np keys(m)\n', '["a", "b"]\n'),
+    ("map_del", 'm = {"a": 1, "b": 2}\ndel(m, "a")\np m\n', "{b: 2}\n"),
+    ("map_len", 'p len({"a": 1, "b": 2})\n', "2\n"),
+    ("map_loop", 'm = {"b": 2, "a": 1}\nfor k in m\n  p k, m[k]\n', "a 1\nb 2\n"),
+    ("map_count", 'w = split("a b a")\nc = {}\nfor x in w\n  if has(c, x)\n    c[x] += 1\n  else\n    c[x] = 1\np c\n', "{a: 2, b: 1}\n"),
+
+    # -- control flow
+    ("if_elif_else", 'f g(n)\n  if n < 0\n    "neg"\n  elif n == 0\n    "zero"\n  else\n    "pos"\np g(-1), g(0), g(5)\n', "neg zero pos\n"),
+    ("inline_if", "f big(n)\n  if n > 10 return \"big\"\n  \"small\"\np big(20), big(2)\n", "big small\n"),
+    ("while_loop", "i = 0\nwhile i < 3\n  p i\n  i += 1\n", "0\n1\n2\n"),
+    ("while_break", "i = 0\nwhile true\n  i += 1\n  if i > 2 break\np i\n", "3\n"),
+    ("continue", "s = 0\nfor i in 1..6\n  if i % 2 == 0 continue\n  s += i\np s\n", "9\n"),
+    ("nested_loops", "for i in 0..2\n  for j in 0..2\n    write \"{i}{j} \"\np\n", "00 01 10 11 \n"),
+    ("range_as_list", "p 1..4\n", "[1, 2, 3]\n"),
+    ("loop_over_string", 'for c in "abc"\n  write c\np\n', "abc\n"),
+    ("else_block_only", "f sign(n)\n  if n >= 0\n    1\n  else\n    -1\np sign(5), sign(-5)\n", "1 -1\n"),
+    ("empty_range", "n = 0\nfor i in 5..5\n  n += 1\np n\n", "0\n"),
+
+    # -- functions
+    ("func_simple", "f add(a, b)\n  a + b\np add(2, 3)\n", "5\n"),
+    ("func_typed", "f add(a: int, b: int) -> int\n  a + b\np add(2, 3)\n", "5\n"),
+    ("func_recur", "f fib(n: int)\n  if n < 2 return n\n  fib(n - 1) + fib(n - 2)\np fib(10)\n", "55\n"),
+    ("func_float", "f half(x)\n  x / 2\np half(5), half(5.0)\n", "2.5 2.5\n"),
+    ("func_no_args", "f greeting() p \"hi\"\ngreeting()\n", "hi\n"),
+    ("func_call_no_parens", 'f shout(s) upper(s) + "!"\np shout("hey")\n', "HEY!\n"),
+    ("func_early_return", "f pick(n)\n  if n > 5 return \"big\"\n  if n > 1 return \"mid\"\n  \"small\"\np pick(9), pick(3), pick(0)\n", "big mid small\n"),
+    ("func_list_arg", "f total(l)\n  s = 0\n  for x in l\n    s += x\n  s\np total([1, 2, 3])\n", "6\n"),
+
+    # -- builtins
+    ("type_names", 'p type(1), type(1.5), type("s"), type([1]), type({}), type(nil)\n',
+     "int float string list map nil\n"),
+    ("builtin_int", 'p int("42") + 1\n', "43\n"),
+    ("builtin_num", 'p num("2.5") * 2\n', "5.0\n"),
+    ("builtin_str", "p str(12) + \"x\"\n", "12x\n"),
+    ("builtin_math", "p abs(-3), sqrt(16), floor(2.7), ceil(2.1), min(1, 2), max(1, 2)\n",
+     "3 4.0 2 3 1 2\n"),
+    ("builtin_sum_range", "p sum(1..5)\n", "10\n"),
+    ("builtin_vals", 'p vals({"a": 1, "b": 2})\n', "[1, 2]\n"),
+
+    # -- bigger programs
+    ("fizzbuzz", 'for i in 1..16\n'
+                 '  if i % 15 == 0\n'
+                 '    p "FizzBuzz"\n'
+                 '  elif i % 3 == 0\n'
+                 '    p "Fizz"\n'
+                 '  elif i % 5 == 0\n'
+                 '    p "Buzz"\n'
+                 '  else\n'
+                 '    p i\n',
+     "1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz\n"),
+    ("word_count", 't = "the cat the dog the bird"\nc = {}\nfor w in split(t)\n'
+                   '  c[w] = (0 if not has(c, w) else c[w]) + 1\n'
+                   'for w in sort(keys(c))\n  p "{w}: {c[w]}"\n',
+     "bird: 1\ncat: 1\ndog: 1\nthe: 3\n"),
+    ("primes", 'n = 30\nfor i in 2..n\n  prime = true\n  d = 2\n  while d * d <= i\n'
+               '    if i % d == 0\n      prime = false\n      break\n    d += 1\n'
+               '  if prime write "{i} "\np\n',
+     "2 3 5 7 11 13 17 19 23 29 \n"),
+    ("matrix_sum", 'm = [[1, 2], [3, 4], [5, 6]]\ns = 0\nfor row in m\n'
+                   '  for v in row\n    s += v\np s\n', "21\n"),
+    ("globals", "x = 10\nf show()\n  p x\nshow()\nx = 20\nshow()\n", "10\n20\n"),
+]
+
+ERR_CASES = [
+    ("err_unknown_name", "p nope\n", "unknown name"),
+    ("err_unknown_func", "nope(1)\n", "unknown function"),
+    ("err_bad_indent", "if true\n  p 1\n p 2\n", "line up"),
+    ("err_unclosed_string", 'p "abc\n', "never ends"),
+    ("err_missing_paren", "p (1 + 2\n", "expected )"),
+    ("err_unknown_type", "f g(a: zd)\n  a\n", "unknown type"),
+    ("err_wrong_arg_count", "f g(a)\n  a\ng(1, 2)\n", "g needs 1 value"),
+]
+
+STD_PRE = "use std\n"
+MULTI_CASES = [
+    # -- files that use other files
+    ("import_one", {"main.kyre": "use util\np add2(3)\n",
+                     "util.kyre": "f add2(x)\n  x + 2\n"}, "5\n"),
+    ("import_chain", {"main.kyre": "use util\np twice(4)\n",
+                       "util.kyre": "use mathlib\nf twice(x)\n  double(x)\n",
+                       "mathlib.kyre": "f double(x)\n  x * 2\n"}, "8\n"),
+    ("import_shared", {"main.kyre": "use a\nuse b\np one() + two()\n",
+                        "a.kyre": "use common\nf one()\n  base()\n",
+                        "b.kyre": "use common\nf two()\n  base() + 1\n",
+                        "common.kyre": "f base()\n  10\n"}, "21\n"),
+    ("import_old_duk", {"main.kyre": "use old\np old_sum()\n",
+                         "old.duk": "f old_sum()\n  1 + 2\n"}, "3\n"),
+    ("import_beats_nothing", {"main.kyre": "use util\nf add2(x)\n  x + 100\np add2(3)\n",
+                              "util.kyre": "f add2(x)\n  x + 2\n"}, "103\n"),
+
+    # -- the standard library
+    ("std_freq", {"main.kyre": STD_PRE + 'p freq(split("a b a"))\n'}, "{a: 2, b: 1}\n"),
+    ("std_words", {"main.kyre": STD_PRE + 'p words("a  b"), len(words("  "))\n'}, '["a", "b"] 0\n'),
+    ("std_topwords", {"main.kyre": STD_PRE + 'p topwords("a b b c c c")[0..2]\n'}, '["c", "b"]\n'),
+    ("std_uniq", {"main.kyre": STD_PRE + 'p uniq([1, 2, 1, 3, 2])\n'}, "[1, 2, 3]\n"),
+    ("std_repeat", {"main.kyre": STD_PRE + 'p repeat("ab", 3), repeat("x", 0)\n'}, "ababab \n"),
+    ("std_maxof", {"main.kyre": STD_PRE + 'p maxof([3, 9, 2]), minof([3, 9, 2])\n'}, "9 2\n"),
+    ("std_sortdesc", {"main.kyre": STD_PRE + 'l = [1, 3, 2]\np sortdesc(l), l\n'}, "[3, 2, 1] [1, 3, 2]\n"),
+    ("std_avg", {"main.kyre": STD_PRE + "p avg([1, 2, 3])\n"}, "2.0\n"),
+    ("std_flat", {"main.kyre": STD_PRE + "p flat([[1, 2], [3], []])\n"}, "[1, 2, 3]\n"),
+    ("std_clamp", {"main.kyre": STD_PRE + "p clamp(5, 0, 3), clamp(-1, 0, 3), clamp(2, 0, 3)\n"}, "3 0 2\n"),
+    ("std_to", {"main.kyre": STD_PRE + "p to(4)\n"}, "[0, 1, 2, 3]\n"),
+]
+
+MULTI_ERR_CASES = [
+    ("err_missing_module", {"main.kyre": "use nowhere\np 1\n"}, "cannot find module"),
+    ("err_module_loop", {"main.kyre": "use a\np 1\n",
+                          "a.kyre": "use main\nf g()\n  1\n"}, "use each other"),
+]
+
+RUN_CASES = [
+    ("run_div_zero", "x = 0\np 1 / x\n", "division by zero", 2),
+    ("run_index", "l = [1]\np l[5]\n", "out of range", 2),
+    ("run_not_a_list", "p len(5)\n", "", 1),
+]
+
+
+def run_one(src, name, tmpdir):
+    path = os.path.join(tmpdir, name + ".kyre")
+    with open(path, "w") as fh:
+        fh.write(src)
+    binary = kyrec.build(path)
+    res = subprocess.run([binary], capture_output=True, text=True, timeout=30)
+    return res
+
+
+def main():
+    fails = []
+    total = 0
+    for name, src, want in CASES:
+        total += 1
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                res = run_one(src, name, td)
+            except kyrec.KyreError as e:
+                fails.append((name, "compile error: " + e.render()))
+                continue
+            except Exception as e:  # noqa: BLE001
+                fails.append((name, "crashed: %r" % (e,)))
+                continue
+            if res.stdout != want:
+                fails.append((name, "want %r, got %r" % (want, res.stdout)))
+            elif res.returncode != 0:
+                fails.append((name, "exit %d: %s" % (res.returncode, res.stderr)))
+
+    for name, src, needle in ERR_CASES:
+        total += 1
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, name + ".kyre")
+            with open(path, "w") as fh:
+                fh.write(src)
+            try:
+                kyrec.build(path)
+                fails.append((name, "should have been a compile error"))
+            except kyrec.KyreError as e:
+                txt = e.render()
+                if needle not in txt:
+                    fails.append((name, "wrong error: " + txt))
+                elif ":" not in txt:
+                    fails.append((name, "error has no line number: " + txt))
+
+    for name, files, want in MULTI_CASES:
+        total += 1
+        with tempfile.TemporaryDirectory() as td:
+            for fn, text in files.items():
+                with open(os.path.join(td, fn), "w") as fh:
+                    fh.write(text)
+            try:
+                binary = kyrec.build(os.path.join(td, "main.kyre"))
+                res = subprocess.run([binary], capture_output=True, text=True, timeout=60)
+            except kyrec.KyreError as e:
+                fails.append((name, "compile error: " + e.render()))
+                continue
+            except Exception as e:  # noqa: BLE001
+                fails.append((name, "crashed: %r" % (e,)))
+                continue
+            if res.stdout != want:
+                fails.append((name, "want %r, got %r" % (want, res.stdout)))
+            elif res.returncode != 0:
+                fails.append((name, "exit %d: %s" % (res.returncode, res.stderr)))
+
+    for name, files, needle in MULTI_ERR_CASES:
+        total += 1
+        with tempfile.TemporaryDirectory() as td:
+            for fn, text in files.items():
+                with open(os.path.join(td, fn), "w") as fh:
+                    fh.write(text)
+            try:
+                kyrec.build(os.path.join(td, "main.kyre"))
+                fails.append((name, "should have been a compile error"))
+            except kyrec.KyreError as e:
+                if needle not in e.render():
+                    fails.append((name, "wrong error: " + e.render()))
+
+    for name, src, needle, line in RUN_CASES:
+        total += 1
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                res = run_one(src, name, td)
+            except Exception as e:  # noqa: BLE001
+                fails.append((name, "crashed: %r" % (e,)))
+                continue
+            if res.returncode == 0:
+                fails.append((name, "should have stopped with an error"))
+            elif "line %d" % line not in res.stderr:
+                fails.append((name, "error does not name line %d: %s" % (line, res.stderr.strip())))
+
+    for name, why in fails:
+        print("FAIL %-28s %s" % (name, why))
+    print("\n%d tests, %d passed, %d failed" % (total, total - len(fails), len(fails)))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

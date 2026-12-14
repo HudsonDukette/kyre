@@ -1,0 +1,7 @@
+f fib(n: int) -> int
+  if n < 2 return n
+  fib(n - 1) + fib(n - 2)
+
+t0 = ms()
+r = fib(30)
+p r, ms() - t0

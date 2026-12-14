@@ -1,0 +1,16 @@
+f count(limit: int) -> int
+  hits = 0
+  for i in 2..limit
+    prime = true
+    d = 2
+    while d * d <= i
+      if i % d == 0
+        prime = false
+        break
+      d += 1
+    if prime hits += 1
+  hits
+
+t0 = ms()
+r = count(1000000)
+p r, ms() - t0

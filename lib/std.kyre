@@ -1,0 +1,82 @@
+# The Kyre standard library.  Use it with:  use std
+# Every function here is written in Kyre, so it is also a good example.
+
+# Count how often each word appears. Gives back a map.
+f freq(words: list) -> map
+  c = {}
+  for w in words
+    c[w] = (c[w] if has(c, w) else 0) + 1
+  c
+
+# Split text into words on any run of spaces. Gives back a list.
+f words(text: str) -> list
+  split(text)
+
+# Put the words of text in order of how often they appear, most seen first.
+f topwords(text: str) -> list
+  c = freq(words(text))
+  ks = sort(keys(c))
+  out = []
+  i = len(ks) - 1
+  while i >= 0
+    push(out, ks[i])
+    i -= 1
+  out
+
+# Drop repeated items but keep the first order.
+f uniq(l: list) -> list
+  seen = {}
+  out = []
+  for x in l
+    k = str(x)
+    if not has(seen, k)
+      seen[k] = 1
+      push(out, x)
+  out
+
+# The same string n times.
+f repeat(s: str, n: int) -> str
+  out = ""
+  for i in 0..n
+    out += s
+  out
+
+# The biggest value in a list.
+f maxof(l: list) -> any
+  m = l[0]
+  for x in l[1..len(l)]
+    if x > m m = x
+  m
+
+# The smallest value in a list.
+f minof(l: list) -> any
+  m = l[0]
+  for x in l[1..len(l)]
+    if x < m m = x
+  m
+
+# A list in descending order. The list itself is not changed.
+f sortdesc(l: list) -> list
+  reverse(sort(l[0..len(l)]))
+
+# The mean of a list of numbers.
+f avg(l: list) -> float
+  sum(l) / len(l)
+
+# One list built from a list of lists.
+f flat(l: list) -> list
+  out = []
+  for part in l
+    for x in part
+      push(out, x)
+  out
+
+# Keep x inside lo..hi.
+f clamp(x, lo, hi) -> any
+  if x < lo return lo
+  if x > hi return hi
+  x
+
+# A list of whole numbers from a up to but not including b.
+f to(b: int) -> list
+  0..b
