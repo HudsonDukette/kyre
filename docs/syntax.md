@@ -255,9 +255,64 @@ p map([Point(1, 1), Point(2, 2)], fn (q) => q)
 p scale(Point(2, 3), 10)
 ```
 
-A list of one kind of struct keeps that kind, so `l[0].x` reads a field. A
-list built at run time, with `push`, does not: a field read there needs the
-compiler to know the kind.
+A list of one kind of struct keeps that kind, so `l[0].x` reads a field, and a
+loop over the list knows what its values are:
+
+```kyre
+points = [Point(1, 2), Point(3, 4)]
+s = 0
+for q in points
+  s += q.x
+p s             # 4
+```
+
+The emitted C is `((S_Point *)g_q.u.o)->f_x`: one load of the record and one
+load at a fixed offset, the same as `q.x` outside a loop. A list built with
+`push(points, Point(1, 2))` keeps the kind too.
+
+When the compiler cannot see the kind of the list, it stops with the line and
+the fix:
+
+```
+kyre: error: w.kyre:5: the kind of the value in this list is not known, so q.x
+on line 5 cannot be a plain field read. Make the list from records of one
+struct, for example points = [Point(1, 2), Point(3, 4)], or push records of one
+struct into it.
+```
+
+## An error as a value
+
+A function can hand back an error instead of stopping the program. `err(msg)`
+makes one, `is_err(v)` asks, `errmsg(v)` gives the text.
+
+```kyre
+f half(n)
+  if n == 0 return err("cannot halve zero")
+  n / 2
+
+p half(4)              # 2.0
+b = half(0)
+p b                    # error: cannot halve zero
+p type(b)              # error
+if is_err(b)
+  p "bad: " + errmsg(b)
+```
+
+```
+2.0
+error: cannot halve zero
+error
+bad: cannot halve zero
+```
+
+Every operator hands an error back untouched, so it travels up to the line that
+checks it:
+
+```kyre
+b = err("deep")
+p b + 1                # error: deep
+p is_err(b + 1)        # true
+```
 
 ## A named function as a value
 

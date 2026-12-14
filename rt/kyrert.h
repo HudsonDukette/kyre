@@ -36,7 +36,7 @@ struct KList {
   long long n, cap;
 };
 
-enum { T_NIL = 0, T_INT, T_FLT, T_BOOL, T_STR, T_LIST, T_MAP, T_FN, T_OBJ };
+enum { T_NIL = 0, T_INT, T_FLT, T_BOOL, T_STR, T_LIST, T_MAP, T_FN, T_OBJ, T_ERR };
 
 struct KVal {
   int t;
@@ -330,6 +330,16 @@ static KStr kx_str_of_val(KVal v) {
     return v.u.s;
   case T_OBJ:
     return KX_KIND(v.u.o)->show(v.u.o);
+  case T_ERR: {
+    KStr m = v.u.s;
+    long long n = 7 + m.n;
+    s.p = (char *)kx_alloc((size_t)n + 1);
+    memcpy(s.p, "error: ", 7);
+    if (m.n) memcpy(s.p + 7, m.p, (size_t)m.n);
+    s.p[n] = 0;
+    s.n = n;
+    return s;
+  }
   case T_FN: {
     char *p = (char *)kx_alloc(5);
     memcpy(p, "<fn>", 4);
@@ -679,6 +689,7 @@ KX_HOT int kx_rank(KVal v) {
   case T_MAP: return 4;
   case T_FN: return 5;
   case T_OBJ: return 6;
+  case T_ERR: return 7;
   }
   return 4;
 }
@@ -696,7 +707,7 @@ static int kx_cmp_val(KVal a, KVal b) {
     }
     return a.u.i < b.u.i ? -1 : (a.u.i > b.u.i ? 1 : 0);
   }
-  if (a.t == T_STR && b.t == T_STR) {
+  if ((a.t == T_STR && b.t == T_STR) || (a.t == T_ERR && b.t == T_ERR)) {
     long long n = a.u.s.n < b.u.s.n ? a.u.s.n : b.u.s.n;
     int c = n ? memcmp(a.u.s.p, b.u.s.p, (size_t)n) : 0;
     if (c) return c < 0 ? -1 : 1;
@@ -725,6 +736,7 @@ KX_HOT long long kx_truth(KVal v) {
   case T_MAP: return v.u.m->n != 0;
   case T_FN: return 1;
   case T_OBJ: return 1;
+  case T_ERR: return 1;
   }
   return 0;
 }
@@ -734,6 +746,8 @@ KX_HOT long long kx_truth(KVal v) {
 static const char *kx_kind(KVal v);
 
 KX_HOT KVal kx_add(KVal a, KVal b, long long line) {
+  if (a.t == T_ERR) return a;
+  if (b.t == T_ERR) return b;
   if (a.t == T_INT && b.t == T_INT) return kx_int(a.u.i + b.u.i);
   if (kx_num(a) && kx_num(b)) {
     if (a.t == T_FLT || b.t == T_FLT) return kx_flt(kx_as_dbl(a) + kx_as_dbl(b));
@@ -755,6 +769,8 @@ KX_HOT KVal kx_add(KVal a, KVal b, long long line) {
 }
 
 static KVal kx_sub(KVal a, KVal b, long long line) {
+  if (a.t == T_ERR) return a;
+  if (b.t == T_ERR) return b;
   if (a.t == T_INT && b.t == T_INT) return kx_int(a.u.i - b.u.i);
   if (kx_num(a) && kx_num(b)) return kx_flt(kx_as_dbl(a) - kx_as_dbl(b));
   kx_die(line, "cannot subtract %s from %s", kx_kind(b), kx_kind(a));
@@ -762,6 +778,8 @@ static KVal kx_sub(KVal a, KVal b, long long line) {
 }
 
 static KVal kx_mul(KVal a, KVal b, long long line) {
+  if (a.t == T_ERR) return a;
+  if (b.t == T_ERR) return b;
   if (a.t == T_INT && b.t == T_INT) return kx_int(a.u.i * b.u.i);
   if (kx_num(a) && kx_num(b)) return kx_flt(kx_as_dbl(a) * kx_as_dbl(b));
   if (a.t == T_STR && b.t == T_INT) {
@@ -774,6 +792,8 @@ static KVal kx_mul(KVal a, KVal b, long long line) {
 }
 
 static KVal kx_div(KVal a, KVal b, long long line) {
+  if (a.t == T_ERR) return a;
+  if (b.t == T_ERR) return b;
   if (!kx_num(a) || !kx_num(b)) kx_die(line, "division needs two numbers");
   double d = kx_as_dbl(b);
   if (d == 0.0) kx_die(line, "division by zero");
@@ -781,6 +801,8 @@ static KVal kx_div(KVal a, KVal b, long long line) {
 }
 
 static KVal kx_idiv(KVal a, KVal b, long long line) {
+  if (a.t == T_ERR) return a;
+  if (b.t == T_ERR) return b;
   if (a.t == T_INT && b.t == T_INT) {
     if (b.u.i == 0) kx_die(line, "division by zero");
     long long x = a.u.i, y = b.u.i, q = x / y;
@@ -793,6 +815,8 @@ static KVal kx_idiv(KVal a, KVal b, long long line) {
 }
 
 static KVal kx_mod(KVal a, KVal b, long long line) {
+  if (a.t == T_ERR) return a;
+  if (b.t == T_ERR) return b;
   if (a.t == T_INT && b.t == T_INT) {
     if (b.u.i == 0) kx_die(line, "modulo by zero");
     long long r = a.u.i % b.u.i;
@@ -808,6 +832,8 @@ static KVal kx_mod(KVal a, KVal b, long long line) {
 }
 
 static KVal kx_pow(KVal a, KVal b, long long line) {
+  if (a.t == T_ERR) return a;
+  if (b.t == T_ERR) return b;
   if (!kx_num(a) || !kx_num(b)) kx_die(line, "power needs two numbers");
   if (a.t == T_INT && b.t == T_INT && b.u.i >= 0) {
     long long base = a.u.i, e = b.u.i, r = 1;
@@ -822,6 +848,7 @@ static KVal kx_pow(KVal a, KVal b, long long line) {
 }
 
 static KVal kx_neg(KVal a, long long line) {
+  if (a.t == T_ERR) return a;
   if (a.t == T_INT) return kx_int(-a.u.i);
   if (kx_num(a)) return kx_flt(-kx_as_dbl(a));
   kx_die(line, "cannot negate this value");
@@ -842,6 +869,7 @@ static const char *kx_kind(KVal v) {
   case T_MAP: return "a map";
   case T_FN: return "a function";
   case T_OBJ: return KX_KIND(v.u.o)->name;
+  case T_ERR: return "an error";
   }
   return "a value";
 }
@@ -1343,6 +1371,7 @@ static KVal kx_concat(long long n, ...) {
 /* ---------- indexing ---------- */
 
 KX_HOT KVal kx_index(KVal o, KVal i, long long line) {
+  if (o.t == T_ERR) return o;
   if (o.t == T_LIST) {
     return kx_list_get(o.u.l, kx_as_int(i, line), line);
   }
@@ -1491,6 +1520,7 @@ static KVal kx_type(KVal v) {
   case T_MAP: return kx_str("map");
   case T_FN: return kx_str("fn");
   case T_OBJ: return kx_str(KX_KIND(v.u.o)->name);
+  case T_ERR: return kx_str("error");
   }
   return kx_str("?");
 }
@@ -1569,3 +1599,23 @@ static KVal kx_input(KVal prompt) {
 }
 
 #endif /* KYRERT_H */
+
+/* ---------- an error as a value ---------- */
+
+/* err("no such file: " + name) makes a value a function can hand back. Every
+ * operator passes it on, so it travels up without a check on every line, and
+ * is_err(v) is the one question a caller asks. */
+KX_HOT KVal kx_err(KVal msg, long long line) {
+  (void)line;
+  KVal v;
+  v.t = T_ERR;
+  v.u.s = kx_str_of_val(msg);
+  return v;
+}
+
+KX_HOT long long kx_is_err(KVal v) { return v.t == T_ERR; }
+
+KX_HOT KVal kx_errmsg(KVal v) {
+  if (v.t != T_ERR) return kx_str("");
+  return kx_str(v.u.s.p);
+}

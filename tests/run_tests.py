@@ -160,6 +160,28 @@ CASES = [
      "[P(x=1, y=1), P(x=2, y=2)]\n"),
     ("struct_type", "struct P\n  x: int\nq = P(1)\np type(q)\n", "P\n"),
 
+    # -- a field read on a record that lives in a list
+    ("struct_loop_field", "struct P\n  x: int\n  y: int\nl = [P(1, 2), P(3, 4)]\ns = 0\nfor q in l\n  s += q.x\np s\n",
+     "4\n"),
+    ("struct_loop_push", "struct P\n  x: int\n  y: int\nl = []\nfor i in 0..3\n  push(l, P(i, i * 10))\ns = 0\nfor q in l\n  s += q.y\np s\n",
+     "30\n"),
+    ("struct_loop_write", "struct P\n  x: int\nl = [P(1), P(2)]\nfor q in l\n  q.x = q.x + 10\np l[0].x, l[1].x\n",
+     "11 12\n"),
+    ("struct_loop_call", "struct P\n  x: int\n  y: int\nf dbl(q: P) -> P\n  P(q.x * 2, q.y)\nl = [P(1, 2)]\nfor q in l\n  p dbl(q)\n",
+     "P(x=2, y=2)\n"),
+    ("struct_loop_text", 'struct W\n  s: str\nl = [W("a"), W("b")]\nout = ""\nfor w in l\n  out += w.s\np out\n',
+     "ab\n"),
+
+    # -- an error as a value
+    ("err_value", 'f half(n)\n  if n == 0 return err("cannot halve zero")\n  n / 2\np half(4)\np half(0)\n',
+     "2.0\nerror: cannot halve zero\n"),
+    ("err_check", 'b = err("bad input")\np is_err(b), errmsg(b), type(b)\n',
+     "true bad input error\n"),
+    ("err_travels", 'b = err("deep")\np b + 1\np is_err(b + 1)\n', "error: deep\ntrue\n"),
+    ("err_not_error", 'p is_err(5), errmsg(5) == ""\n', "false true\n"),
+    ("err_branch", 'b = err("nope")\nif is_err(b)\n  p "bad: " + errmsg(b)\nelse\n  p b\n',
+     "bad: nope\n"),
+
     # -- the very smallest sign proofs
     ("mod_negative_var", "a = 0 - 5\np a % 3, a // 2\n", "1 -3\n"),
     ("mod_positive_loop", "s = 0\nfor i in 0..4\n  s = (s * 31 + i) % 1000000007\np s\n", "1026\n"),
@@ -228,6 +250,9 @@ ERR_CASES = [
     ("err_fn_arg_count", "f sq(x)\n  x * x\np sq(1, 2)\n", "sq needs 1 value, you gave 2"),
     ("err_struct_field", "struct P\n  x: int\nq = P(1)\np q.z\n", "P has no field 'z'"),
     ("err_struct_count", "struct P\n  x: int\nq = P(1, 2)\n", "P takes 1 value, you gave 2"),
+    # a field read in a loop needs a list the compiler can name the kind of
+    ("err_struct_loop_kind", "struct P\n  x: int\nws = split(\"a b\")\nfor q in ws\n  p q.x\n",
+     "the kind of the value in this list is not known, so q.x on line 5"),
     ("err_unknown_func", "nope(1)\n", "unknown function"),
     ("err_bad_indent", "if true\n  p 1\n p 2\n", "line up"),
     ("err_unclosed_string", 'p "abc\n', "never ends"),

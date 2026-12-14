@@ -20,7 +20,7 @@ import shutil
 import sys
 import subprocess
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RT_DIR = os.path.join(HERE, "rt")
 LIB_DIR = os.path.join(HERE, "lib")
@@ -272,7 +272,7 @@ BUILTIN_NAMES = {
     "type", "ms", "split", "join", "upper", "lower", "trim", "sort",
     "reverse", "push", "pop", "keys", "vals", "has", "del", "sum",
     "min", "max", "abs", "sqrt", "floor", "ceil",     "list", "map", "input",
-    "argv", "args", "argc", "filter",
+    "argv", "args", "argc", "filter", "err", "is_err", "errmsg",
 }
 
 
@@ -844,7 +844,26 @@ BUILTIN_RET = {
     "sqrt": FLT, "floor": INT, "ceil": INT,
     "list": DYN, "map": DYN, "input": DYN, "in": INT, "filter": DYN,
     "argv": DYN, "args": DYN, "argc": INT,
+    "err": DYN, "is_err": BOOL, "errmsg": DYN,
 }
+
+
+def field_read_on(node, name):
+    """The first name.f in a piece of code: (field, line), or None."""
+    if isinstance(node, tuple):
+        if (node and node[0] == "field" and isinstance(node[1], tuple)
+                and node[1][0] == "name" and node[1][1] == name):
+            return (node[2], node[3])
+        for x in node[1:]:
+            r = field_read_on(x, name)
+            if r is not None:
+                return r
+    elif isinstance(node, list):
+        for x in node:
+            r = field_read_on(x, name)
+            if r is not None:
+                return r
+    return None
 
 
 class Program:
@@ -979,7 +998,20 @@ class Checker:
                 tb = self.a_expr(it[2], env, fn)
                 t = INT if (ta == INT and tb == INT) else DYN
             else:
-                self.a_expr(it, env, fn)
+                # for p in points: the list says what p is. A list of records
+                # of one struct gives p that struct, so p.x is a plain read.
+                tt = self.a_expr(it, env, fn)
+                t = list_elem(tt)
+                if not is_obj(t):
+                    bad = field_read_on(s[3], s[1])
+                    if bad is not None:
+                        raise KyreError(
+                            "the kind of the value in this list is not known, so %s.%s on line %d "
+                            "cannot be a plain field read. Make the list from records of one struct, "
+                            "for example %s = [Point(1, 2), Point(3, 4)], or push records of one "
+                            "struct into it." % (s[1], bad[0], bad[1],
+                                                  it[1] if it[0] == "name" else "points"),
+                            bad[1], self.prog.main_file)
             self.note(env, s[1], t)
             self.analyze(s[3], env, fn)
 
@@ -1056,6 +1088,16 @@ class Checker:
         if k == "call":
             name = e[1]
             argts = [self.a_expr(a, env, fn) for a in e[2]]
+            # push(points, Point(1, 2)) says what the list holds from here on
+            if (name == "push" and len(e[2]) == 2 and e[2][0][0] == "name"
+                    and is_obj(argts[1])):
+                n0 = e[2][0][1]
+                want = "list:" + argts[1]
+                cur = env.get(n0)
+                if cur is None or cur == DYN or cur == "list":
+                    env[n0] = want
+                elif cur != want:
+                    env[n0] = DYN
             if name not in self.fns and name not in BUILTIN_RET and (name in env or name in self.gtypes):
                 # a name that holds a function value
                 return DYN
@@ -1956,6 +1998,15 @@ class Gen:
         if name == "type":
             need(1)
             return "kx_type(%s)" % d[0], DYN
+        if name == "err":
+            need(1)
+            return "kx_err(%s, %d)" % (d[0], line), DYN
+        if name == "is_err":
+            need(1)
+            return "kx_is_err(%s)" % d[0], BOOL
+        if name == "errmsg":
+            need(1)
+            return "kx_errmsg(%s)" % d[0], DYN
         if name == "ms":
             need(0)
             return "kx_ms()", FLT

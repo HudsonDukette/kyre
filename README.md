@@ -4,7 +4,7 @@ A small, fast programming language built for code written by AI.
 
 By **Hudson Dukette**.
 
-Version 0.8.0. Docs: https://kyre-docs-pmeatg.freebuff.site
+Version 0.9.0. Docs: https://kyre-docs-pmeatg.freebuff.site
 
 Kyre aims at three things:
 
@@ -73,10 +73,10 @@ opt-level=3 -C target-cpu=native`.
 
 | task | Kyre | Python | Rust | Kyre vs Python | Kyre vs Rust |
 |---|---|---|---|---|---|
-| loop, 5M hash rounds | 19.9 ms | 363.9 ms | 17.8 ms | 18.3x faster | 1.12x slower |
-| fib(30) | 1.27 ms | 86.7 ms | 1.92 ms | 68.5x faster | 1.52x faster |
-| sieve to 1,000,000 | 102.6 ms | 3853 ms | 101.8 ms | 37.6x faster | level |
-| word count | 0.058 ms | 0.286 ms | 0.049 ms | 4.9x faster | 1.18x slower |
+| loop, 5M hash rounds | 16.6 ms | 346.3 ms | 16.5 ms | 20.8x faster | level |
+| fib(30) | 1.33 ms | 78.8 ms | 1.96 ms | 59.2x faster | 1.47x faster |
+| sieve to 1,000,000 | 95.4 ms | 3742 ms | 97.6 ms | 39.2x faster | level |
+| word count | 0.060 ms | 0.304 ms | 0.054 ms | 5.1x faster | 1.11x slower |
 
 Kyre is faster than Python on all four tasks, faster than Rust on `fib` and the
 sieve, and level with Rust on the counting loop. The machine moves by 10 to 25
@@ -84,11 +84,28 @@ percent between runs, so treat the last column as "level" for anything near
 1.0; the same command run twice is in [docs/compare.md](docs/compare.md)
 together with every number on this page.
 
-Source size for the same four tasks: Kyre 777 characters, Python 1153
-characters. That is **32.6 % shorter**.
+### Code length
 
-The 30 % rule holds on three of the four tasks and once as a whole. Word
-counting is the weak spot, and it is written down here on purpose.
+The same four programs, counting the lines that are not blank and not a
+comment, and the characters with the spaces taken out:
+
+| task | Kyre lines | Kyre chars | Python lines | Python chars | Rust lines | Rust chars |
+|---|---|---|---|---|---|---|
+| loop | 10 | 102 | 11 | 174 | 20 | 362 |
+| fib | 6 | 71 | 8 | 134 | 12 | 173 |
+| sieve | 15 | 145 | 17 | 217 | 24 | 285 |
+| word count | 12 | 191 | 13 | 242 | 19 | 410 |
+| **all four** | **43** | **509** | **49** | **767** | **75** | **1230** |
+
+Against Python: 12 % fewer lines and 34 % fewer characters. Against Rust:
+43 % fewer lines and 59 % fewer characters.
+
+The goal is 30 % shorter than Python. In characters Kyre is there, at 34 %. In
+lines it is not, at 12 %. A small program is one line per idea in both
+languages, so there is little to take out. The worst case is word counting, at
+79 % of Python's characters: the map update and the two calls around it take as
+many words in Kyre as in Python. The table above is every line of
+`bench/*.kyre`, `bench/*.py` and `bench/*.rs`, counted by one script.
 
 Cold build time, `kyre build` against `rustc`, best of 5: Kyre 368.7 / 287.7 /
 324.5 / 616.5 ms with clang (259.6 / 275.4 / 239.4 / 559.1 with gcc), Rust
@@ -99,12 +116,50 @@ Cold build time, `kyre build` against `rustc`, best of 5: Kyre 368.7 / 287.7 /
 | path | what it is |
 |---|---|
 | `kyre`, `duk` | the commands (`duk` is the old short name, same compiler) |
-| `kyre.py` | the whole compiler: 2,467 lines |
-| `rt/kyrert.h` | the C runtime every program uses: 1,571 lines |
+| `kyre.py` | the whole compiler: 2,518 lines |
+| `rt/kyrert.h` | the C runtime every program uses: 1,621 lines |
 | `lib/std.kyre` | the standard library, written in Kyre |
 | `docs/` | the manual: install, first program, syntax, library, comparison |
 | `bench/` | the same four tasks in Kyre, Python and Rust, and `run.py` |
-| `tests/` | 181 tests, run with `kyre test` |
+| `tests/` | 192 tests, run with `kyre test` |
+
+## New in 0.9.0
+
+- **A field read works in a loop over a list.** `for q in points` then `q.x`:
+  the list says what `q` is, so the C is still a plain read.
+
+```kyre
+struct Point
+  x: int
+  y: int
+
+points = [Point(1, 2), Point(3, 4)]
+s = 0
+for q in points
+  s += q.x
+p s             # 4
+```
+
+  The emitted C holds `((S_Point *)g_q.u.o)->f_x`: one load of the record
+  pointer and one load at a fixed offset. `push(points, Point(1, 2))` keeps the
+  kind too. When the compiler cannot know the kind, it stops and names the line
+  and the fix.
+- **An error is a value.** `err("...")` makes one, `is_err(v)` asks,
+  `errmsg(v)` gives the text. Every operator hands an error back untouched, so
+  it travels up to the line that checks it.
+
+```kyre
+f half(n)
+  if n == 0 return err("cannot halve zero")
+  n / 2
+
+p half(4)              # 2.0
+b = half(0)
+p b                    # error: cannot halve zero
+if is_err(b)
+  p "bad: " + errmsg(b)
+```
+- 192 tests, run with `kyre test`.
 
 ## New in 0.8.0
 
@@ -180,11 +235,11 @@ kyre: runtime error at hello.kyre line 3: cannot add a function and a number
 
 ## Roadmap
 
-1. A struct in a list keeps its kind at run time, but a field can only be read
-   when the compiler knows the kind. `for p in points` then `p.x` does not
-   compile yet.
-2. Memory is never freed today: add an arena or a collector.
-3. A module cannot keep its own top-level values.
+1. Memory is never freed today: add an arena or a collector.
+2. A module cannot keep its own top-level values.
+3. `for q in points` needs the compiler to see the kind of the list. A list
+   handed back by a function that has no annotation still stops at the field
+   read.
 
 ## License
 
