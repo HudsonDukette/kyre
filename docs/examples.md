@@ -242,3 +242,28 @@ stub reply to: why is the sky blue?
 
 That output came from the stub, not from a model. The program itself is the
 same one that talks to `llama-server`.
+
+
+### Any URL, including https
+
+The program takes a URL as its first argument now, so it can reach a local
+`llama-server`, a server on another machine, or an https endpoint:
+
+```
+./talk http://127.0.0.1:8080/completion "why is the sky blue?"
+./talk https://model.example.com/v1/chat/completions "why is the sky blue?"
+```
+
+https needs the OpenSSL headers when you build the program. See
+[Library](stdlib.md#https).
+
+Real output against a public https echo server, which shows the TLS round trip
+but has no model behind it:
+
+```
+$ ./talk https://postman-echo.com/post "hi"
+no text in the reply: {"args":{},"data":{"n_predict":128,"prompt":"hi",...
+```
+
+The body came back, so the request worked. The server is not a model, so it has
+no `content` field to print.

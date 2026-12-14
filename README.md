@@ -4,7 +4,7 @@ A small, fast programming language built for code written by AI.
 
 By **Hudson Dukette**.
 
-Version 1.1.0. Docs: https://kyre-docs-pmeatg.freebuff.site
+Version 1.2.0. Docs: https://kyre-docs-pmeatg.freebuff.site
 
 Kyre aims at three things:
 
@@ -73,10 +73,10 @@ opt-level=3 -C target-cpu=native`.
 
 | task | Kyre | Python | Rust | Kyre vs Python | Kyre vs Rust |
 |---|---|---|---|---|---|
-| loop, 5M hash rounds | 19.7 ms | 300.7 ms | 17.8 ms | 15.3x faster | 1.11x slower |
-| fib(30) | 1.25 ms | 89.5 ms | 1.96 ms | 71.7x faster | 1.57x faster |
-| sieve to 1,000,000 | 107.9 ms | 4027 ms | 112.7 ms | 37.3x faster | 1.04x faster |
-| word count | 0.050 ms | 0.323 ms | 0.051 ms | 6.5x faster | level |
+| loop, 5M hash rounds | 18.7 ms | 364.6 ms | 17.8 ms | 19.5x faster | 1.05x slower |
+| fib(30) | 1.25 ms | 108.2 ms | 1.93 ms | 86.4x faster | 1.54x faster |
+| sieve to 1,000,000 | 119.1 ms | 4757 ms | 182.5 ms | 40.0x faster | 1.53x faster |
+| word count | 0.083 ms | 0.561 ms | 0.083 ms | 6.8x faster | level |
 
 Kyre is faster than Python on all four tasks, faster than Rust on `fib` and the
 sieve in this run, and level with Rust on the counting loop. The machine moves by 10 to 25
@@ -111,37 +111,92 @@ the word count at 9 against 17.
 | path | what it is |
 |---|---|
 | `kyre`, `duk` | the commands (`duk` is the old short name, same compiler) |
-| `kyre.py` | the whole compiler: 2,677 lines |
-| `rt/kyrert.h` | the C runtime every program uses: 2,100 lines |
+| `kyre.py` | the whole compiler: 2,725 lines |
+| `rt/kyrert.h` | the C runtime every program uses: 2,580 lines |
 | `lib/std.kyre` | the standard library, written in Kyre |
 | `docs/` | the manual: install, first program, syntax, library, comparison |
 | `bench/` | the same four tasks in Kyre, Python and Rust, and `run.py` |
-| `tests/` | 229 tests, run with `kyre test` |
+| `tests/` | 238 tests, run with `kyre test` |
 | `examples/` | a Markov generator, a word-frequency CLI, a JSONL extractor and a model talker |
 
-## Kyre 1.1
+## Kyre 1.2
 
-Version 1.1 lets a Kyre program talk to a local model server, and stops a loop
-from leaking the strings it builds and drops.
+Version 1.2 speaks HTTPS, using the OpenSSL already on the machine. A Kyre
+program can now read a real public API.
 
-What 1.1 includes: `http_post(host, port, path, body, timeout_ms)` for plain
-TCP, a `Reply` struct in `lib/std.kyre`, `examples/talk.kyre` against a local
-`llama-server`, and a freeing pass that hands back the memory of a string a loop
-builds and never lets out.
+What 1.2 includes: `http_get(url, ms)` and `http_send(method, url, body, ms)`
+for `http://` and `https://`, redirect following (5 hops), chunked transfer
+decoding, and a kept connection so a second request to the same host reuses the
+socket. The server certificate is checked by default.
 
-What 1.1 does not have, and is honest about:
+What you need for https: the OpenSSL headers at build time.
 
-- No TLS. `http_post` speaks `http://` only, so a local model server works and
-  `https://api.…` does not. TLS needs a library, and Kyre ships without one.
-- No threads and no keep-alive: one request per connection, and the reply is
-  read to the end before it is parsed.
+- Debian or Ubuntu: `sudo apt install libssl-dev`
+- Fedora: `sudo dnf install openssl-devel`
+- macOS: `brew install openssl`
+- If they live in another folder: set `KYRE_SSL_INC` and `KYRE_SSL_LIB`.
+
+Without them the build stops with a message that says exactly this. A program
+that never asks for a URL does not need OpenSSL at all: the linker flags
+`-lssl -lcrypto` go in only when the program calls `http_get` or `http_send`.
+
+What 1.2 does not have, and is honest about:
+
+- No gzip or br decoding. The client does not ask for them, so a server sends
+  plain bytes.
+- No proxy, no cookies, no HTTP/2. One request at a time, over HTTP/1.1.
+- Keep-alive is one kept connection, not a pool. A request to a different host
+  closes it.
 - No way to write a file. A reply goes to stdout.
-- Freeing covers strings a loop builds and drops. A string stored in a list, a
-  map, a field or a name used after the loop is left alone, and memory still
-  grows in a program that keeps every value it makes.
-- `kyre run` compiles the C first, so it starts in about 0.7 to 0.9 s. Use
-  `kyre build` once and run the binary when start-up matters.
-- A module cannot keep its own top-level values.
+- Freeing covers strings a loop builds and drops, not everything. A value
+  stored in a list, a map or a field is kept. There is no collector.
+- `kyre run` compiles the C first, so it starts in about 0.7 to 0.9 s.
+
+## New in 1.2.0
+
+- **HTTPS, with the system OpenSSL.** `http_get` and `http_send` take a full
+  URL and pick TLS when it says `https://`.
+
+```kyre
+r = http_get("https://api.github.com/repos/HudsonDukette/kyre", 20000)
+if is_err(r)
+  p "error:", errmsg(r)
+else
+  d = json_parse(r["body"])
+  p r["status"], d["full_name"], d["stargazers_count"]
+```
+
+  Real output, beside curl on the same machine:
+
+```
+$ ./get
+200 https://api.github.com/repos/HudsonDukette/kyre
+HudsonDukette/kyre 0
+$ curl -s https://api.github.com/repos/HudsonDukette/kyre | ...
+HudsonDukette/kyre 0
+```
+
+- **A POST to a real HTTPS echo server** returns the body it got:
+
+```
+$ ./post
+200 https://postman-echo.com/post
+{hello: kyre, n: 12}
+$ curl -X POST -d '{"hello":"kyre","n":12}' https://postman-echo.com/post
+{'hello': 'kyre', 'n': 12}
+```
+
+- **Redirects, chunked bodies and a kept connection.** Five redirect hops, a
+  `Location` that is a full URL or a path, chunked decoding, and a second
+  request to the same host on the same socket. Each one has a test against a
+  local server.
+- **The certificate is checked.** A server certificate that the machine does
+  not trust stops the call with an error value that says so. `KYRE_CA_FILE`
+  adds one more trusted certificate, which is how the tests trust their own
+  server.
+- **`examples/talk.kyre` takes a URL**, so the model demo can reach an https
+  endpoint as well as a local one.
+- 238 tests, run with `kyre test`.
 
 ## New in 1.1.0
 

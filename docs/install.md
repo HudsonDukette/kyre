@@ -82,3 +82,18 @@ CC=clang kyre hello.kyre
 ```
 
 Set `KYRE_PATH` to a list of folders (like `PATH`) to find imported files.
+
+## OpenSSL, for https
+
+A program that uses `http_get` or `http_send` may reach an `https://` address, so
+it links OpenSSL. The headers must be there when you build it:
+
+```sh
+sudo apt install libssl-dev      # Debian, Ubuntu
+sudo dnf install openssl-devel   # Fedora
+brew install openssl             # macOS
+```
+
+Nothing else in Kyre needs OpenSSL. A program that never asks for a URL builds
+and runs without it. If the headers are missing, the build stops with a message
+that names the packages above.

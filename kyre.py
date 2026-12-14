@@ -20,7 +20,7 @@ import shutil
 import sys
 import subprocess
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RT_DIR = os.path.join(HERE, "rt")
 LIB_DIR = os.path.join(HERE, "lib")
@@ -292,7 +292,7 @@ BUILTIN_NAMES = {
     "type", "ms", "split", "join", "upper", "lower", "trim", "sort",
     "reverse", "push", "pop", "keys", "vals", "has", "del", "sum",
     "min", "max", "abs", "sqrt", "floor", "ceil",     "list", "map", "input",
-    "argv", "args", "argc", "filter", "err", "is_err", "errmsg", "read", "json_parse", "json_emit", "http_post",
+    "argv", "args", "argc", "filter", "err", "is_err", "errmsg", "read", "json_parse", "json_emit", "http_post", "http_get", "http_send",
 }
 
 
@@ -882,7 +882,7 @@ BUILTIN_RET = {
     "list": DYN, "map": DYN, "input": DYN, "in": INT, "filter": DYN,
     "argv": DYN, "args": DYN, "argc": INT,
     "err": DYN, "is_err": BOOL, "errmsg": DYN, "read": DYN,
-    "json_parse": DYN, "json_emit": DYN, "http_post": DYN,
+    "json_parse": DYN, "json_emit": DYN, "http_post": DYN, "http_get": DYN, "http_send": DYN,
 }
 
 
@@ -1531,6 +1531,7 @@ class Gen:
         self.bounds = {}        # statement -> lowest values known there
         self.lo = {}            # lowest values known at the statement in hand
         self.gcounts = {}       # name -> how often this function says it
+        self.tls = False        # the program asked for a URL, so it may need OpenSSL
 
     # -- output
     def line(self, s=""):
@@ -2161,6 +2162,20 @@ class Gen:
             if len(d) == 4:
                 return "kx_http_post(%s, %s, %s, %s, kx_int(5000), %d)" % (d[0], d[1], d[2], d[3], line), DYN
             return "kx_http_post(%s, %s, %s, %s, %s, %d)" % (d[0], d[1], d[2], d[3], d[4], line), DYN
+        if name == "http_get":
+            if len(d) not in (1, 2):
+                raise CompileError(line, "http_get takes a URL, and a wait in milliseconds if you want one")
+            self.tls = True
+            if len(d) == 1:
+                return "kx_http_get(%s, kx_nil(), %d)" % (d[0], line), DYN
+            return "kx_http_get(%s, %s, %d)" % (d[0], d[1], line), DYN
+        if name == "http_send":
+            if len(d) not in (3, 4):
+                raise CompileError(line, "http_send takes a method, a URL, a body, and a wait in milliseconds if you want one")
+            self.tls = True
+            if len(d) == 3:
+                return "kx_http_send(%s, %s, %s, kx_nil(), %d)" % (d[0], d[1], d[2], line), DYN
+            return "kx_http_send(%s, %s, %s, %s, %d)" % (d[0], d[1], d[2], d[3], line), DYN
         if name == "ms":
             need(0)
             return "kx_ms()", FLT
@@ -2290,6 +2305,8 @@ class Gen:
                       for l in self.lams]
             self.out[2:2] = protos + [""]
         self.out.extend(lam_out)
+        if self.tls:
+            self.out[0:0] = ["#define KX_NEEDS_TLS 1"]
         self.out.extend(self.gen_fnrefs())
         if self.fnrefs:
             heads = []
@@ -2592,14 +2609,45 @@ def build(src_path, out_path=None):
     with open(cpath, "w", encoding="utf-8") as fh:
         fh.write(csrc)
     binary = out_path or os.path.join(work, "prog")
-    cmd = [cc] + CFLAGS + ["-I", RT_DIR, cpath, "-o", binary, "-lm"]
+    # A program that asks for a URL may reach https, so it links OpenSSL. The
+    # headers and the library are found the usual way; KYRE_SSL_INC and
+    # KYRE_SSL_LIB point at them when they live somewhere else.
+    tls = "KX_NEEDS_TLS" in csrc
+    extra = []
+    if tls:
+        extra = ["-DKX_TLS"]
+        inc = os.environ.get("KYRE_SSL_INC")
+        lib = os.environ.get("KYRE_SSL_LIB")
+        if inc:
+            for d in inc.split(os.pathsep):
+                if d:
+                    extra = ["-I" + d] + extra
+        if lib:
+            for d in lib.split(os.pathsep):
+                if d:
+                    extra += ["-L" + d]
+    libs = []
+    if tls:
+        libs = os.environ.get("KYRE_SSL_LIBS", "-lssl -lcrypto").split()
+    cmd = [cc] + CFLAGS + extra + ["-I", RT_DIR, cpath, "-o", binary, "-lm"] + libs
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0 and "-march=native" in cmd:
         # this machine's C compiler said no to native tuning; build plainly
         cmd = [c for c in cmd if c != "-march=native"]
         res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        raise KyreError("the C compiler failed:\n" + res.stderr.strip(), None, src_path)
+        err = res.stderr.strip()
+        if tls and ("openssl/ssl.h" in err or "openssl" in err):
+            raise KyreError(
+                "this program uses http_get or http_send, so it needs OpenSSL.\n"
+                "The OpenSSL headers or library were not found on this machine.\n"
+                "Install them: sudo apt install libssl-dev   (Debian, Ubuntu)\n"
+                "                sudo dnf install openssl-devel  (Fedora)\n"
+                "                brew install openssl            (macOS)\n"
+                "Then run kyre again. If they live in another folder, set\n"
+                "KYRE_SSL_INC=<include dir> and KYRE_SSL_LIB=<lib dir>.\n\n"
+                + err, None, src_path)
+        raise KyreError("the C compiler failed:\n" + err, None, src_path)
     return binary
 
 

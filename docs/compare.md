@@ -380,3 +380,22 @@ at the end of the turn.
 
 Freeing only touches a string that no other name, list, map or field can reach.
 `KYRE_NO_DROP=1` turns the pass off, which is how the "off" column was measured.
+
+## Kyre 1.2.0
+
+The four programs after HTTPS, GET, redirects, chunked bodies and the kept
+connection:
+
+| task | Kyre ms | Python ms | Rust ms | Python / Kyre | Kyre / Rust |
+|---|---|---|---|---|---|
+| loop | 18.739 | 364.613 | 17.844 | 19.5x | 1.05x |
+| fib | 1.252 | 108.214 | 1.930 | 86.4x | 0.65x |
+| sieve | 119.052 | 4757.069 | 182.539 | 40.0x | 0.65x |
+| wordfreq | 0.083 | 0.561 | 0.083 | 6.8x | 1.00x |
+
+Code length did not change: 40 lines and 758 characters for Kyre, 65 and 1153
+for Python. The machine was busy during this run, which is why the Rust sieve
+came out at 182.5 ms instead of its usual 110 to 125 ms.
+
+A program that uses `http_get` or `http_send` links OpenSSL, so its binary is
+bigger; a program that does not is unaffected.

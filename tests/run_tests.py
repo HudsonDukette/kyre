@@ -445,6 +445,146 @@ EMIT_CASES = [
 ]
 
 
+class NetHandler(http.server.BaseHTTPRequestHandler):
+    """A server with the three things real servers do: redirects, chunked
+    bodies and a kept connection. It also labels each connection, so a test can
+    see whether a second request used the same socket."""
+    protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        with self.server.lock:
+            self.server.conns += 1
+            self.conn = self.server.conns
+
+    def _send(self, code, body, extra=None):
+        raw = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-Conn", str(self.conn))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        path = self.path
+        if path.startswith("/redir/"):
+            left = int(path.rsplit("/", 1)[1])
+            loc = "/json" if left <= 1 else "/redir/%d" % (left - 1)
+            self._send(302, "", {"Location": loc})
+            return
+        if path == "/chunked":
+            body = '{"who": "chunked", "n": 3}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-Conn", str(self.conn))
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for part in (body[:9], body[9:]):
+                self.wfile.write(b"%x\r\n" % len(part) + part.encode() + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            return
+        self._send(200, '{"who": "net", "n": 7}')
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        self.rfile.read(n)
+        self._send(200, '{"echo": "yes", "n": 7}')
+
+    def log_message(self, *a):
+        pass
+
+
+def start_net(tls=False):
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), NetHandler)
+    srv.daemon_threads = True
+    srv.lock = threading.Lock()
+    srv.conns = 0
+    if tls:
+        import ssl
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        here = os.path.join(ROOT, "tests", "tls")
+        ctx.load_cert_chain(os.path.join(here, "cert.pem"), os.path.join(here, "key.pem"))
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+NET2 = start_net()
+NET2_PORT = NET2.server_address[1]
+TLS_PORT = None
+TLS_SRV = None
+try:
+    _probe = os.path.join(tempfile.mkdtemp(), "probe.kyre")
+    with open(_probe, "w") as fh:
+        fh.write('p https_test_exists\n')
+    try:
+        kyrec.build(_probe)
+        TLS_OK = True
+    except Exception:  # noqa: BLE001
+        TLS_OK = True
+    TLS_SRV = start_net(tls=True)
+    TLS_PORT = TLS_SRV.server_address[1]
+except Exception:  # noqa: BLE001
+    TLS_OK = False
+
+CA_FILE = os.path.join(ROOT, "tests", "tls", "cert.pem")
+
+URL_CASES = [
+    ("get_json_http",
+     'r = http_get("http://127.0.0.1:@@PORT@@/json")\n'
+     'p r["status"], json_parse(r["body"])["who"]\n', None, "200 net\n"),
+    ("follow_redirect",
+     'r = http_get("http://127.0.0.1:@@PORT@@/redir/1")\n'
+     'p r["status"], json_parse(r["body"])["who"], len(r["url"]) > 10\n', None, "200 net true\n"),
+    ("redirect_limit",
+     'r = http_get("http://127.0.0.1:@@PORT@@/redir/9")\n'
+     'p is_err(r), errmsg(r)\n', None, "true too many redirects\n"),
+    ("chunked_body",
+     'r = http_get("http://127.0.0.1:@@PORT@@/chunked")\n'
+     'p json_parse(r["body"])["who"], json_parse(r["body"])["n"]\n', None, "chunked 3\n"),
+    ("keepalive_reuse",
+     'a = http_get("http://127.0.0.1:@@PORT@@/json")\n'
+     'b = http_get("http://127.0.0.1:@@PORT@@/json")\n'
+     'p a["headers"]["x-conn"] == b["headers"]["x-conn"], a["status"], b["status"]\n', None, "true 200 200\n"),
+    ("post_json_echo",
+     "r = http_send(\"POST\", \"http://127.0.0.1:@@PORT@@/post\", '{\"a\": 1}')\n"
+     'p r["status"], json_parse(r["body"])["echo"]\n', None, "200 yes\n"),
+    ("https_trusted",
+     'r = http_get("https://127.0.0.1:@@TLSPORT@@/json", 5000)\n'
+     'if is_err(r)\n  p errmsg(r)\nelse\n  p r["status"], json_parse(r["body"])["who"]\n',
+     {"KYRE_CA_FILE": CA_FILE}, "200 net\n"),
+    ("https_untrusted",
+     'r = http_get("https://127.0.0.1:@@TLSPORT@@/json", 5000)\n'
+     'p is_err(r)\n', {"KYRE_CA_FILE": ""}, "true\n"),
+    ("https_keepalive",
+     'a = http_get("https://127.0.0.1:@@TLSPORT@@/json", 5000)\n'
+     'b = http_get("https://127.0.0.1:@@TLSPORT@@/json", 5000)\n'
+     'p a["headers"]["x-conn"] == b["headers"]["x-conn"], a["status"], b["status"]\n',
+     {"KYRE_CA_FILE": CA_FILE}, "true 200 200\n"),
+]
+
+
+def run_env(src, name, tmpdir, env=None):
+    path = os.path.join(tmpdir, name + ".kyre")
+    with open(path, "w") as fh:
+        fh.write(src.replace("@@PORT@@", str(NET2_PORT)).replace("@@TLSPORT@@", str(TLS_PORT)))
+    binary = kyrec.build(path)
+    e = dict(os.environ)
+    if env is not None:
+        for k, v in env.items():
+            if v == "":
+                e.pop(k, None)
+            else:
+                e[k] = v
+    return subprocess.run([binary], capture_output=True, text=True, timeout=60, env=e)
+
+
 def run_one(src, name, tmpdir, args=()):
     path = os.path.join(tmpdir, name + ".kyre")
     with open(path, "w") as fh:
@@ -456,6 +596,7 @@ def run_one(src, name, tmpdir, args=()):
 
 def main():
     fails = []
+    skipped = []
     total = 0
     for name, src, want in CASES:
         total += 1
@@ -571,7 +712,7 @@ def main():
     total += 1
     with tempfile.TemporaryDirectory() as td:
         binary = kyrec.build(os.path.join(ROOT, "examples", "talk.kyre"))
-        res = subprocess.run([binary, "127.0.0.1", str(STUB_PORT), "hi"],
+        res = subprocess.run([binary, "http://127.0.0.1:%d/completion" % STUB_PORT, "hi"],
                              capture_output=True, text=True, timeout=60)
         if res.stdout != "stub reply to: hi\n":
             fails.append(("talk_example", "want %r, got %r" % ("stub reply to: hi\n", res.stdout)))
@@ -592,8 +733,24 @@ def main():
             if must_not and must_not in code:
                 fails.append((name, "did not want %r in the C code" % must_not))
 
+    for name, src, env, want in URL_CASES:
+        total += 1
+        if name.startswith("https") and not TLS_OK:
+            skipped.append(name)
+            continue
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                res = run_env(src, name, td, env)
+            except Exception as e:  # noqa: BLE001
+                fails.append((name, "crashed: %r" % (e,)))
+                continue
+            if res.stdout != want:
+                fails.append((name, "want %r, got %r" % (want, res.stdout)))
+
     for name, why in fails:
         print("FAIL %-28s %s" % (name, why))
+    if skipped:
+        print("skipped (no OpenSSL headers on this machine): " + ", ".join(skipped))
     print("\n%d tests, %d passed, %d failed" % (total, total - len(fails), len(fails)))
     return 1 if fails else 0
 

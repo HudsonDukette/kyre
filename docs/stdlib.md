@@ -114,7 +114,9 @@ export KYRE_PATH="$HOME/kyre-lib"
 
 | call | what it does |
 |---|---|
-| `http_post(host, port, path, body, ms)` | send a POST with a JSON body, wait at most `ms` milliseconds |
+| `http_get(url, ms)` | GET a URL, `http://` or `https://`, wait at most `ms` milliseconds |
+| `http_send(method, url, body, ms)` | any method, with a body |
+| `http_post(host, port, path, body, ms)` | POST to a plain-TCP host and path |
 | `http_post(host, port, path, body)` | the same, waiting 5000 ms |
 | `reply(v)` (from `use std`) | turn a good result into a `Reply`: `status`, `headers`, `body` |
 | `answer(d)` (from `use std`) | the text inside a model reply |
@@ -144,3 +146,22 @@ else
 Plain TCP only. There is no TLS: `http://` works and `https://` does not. The
 call reads the whole reply before it parses it, and it closes the connection
 after one request.
+
+
+### https
+
+`https://` needs the OpenSSL headers when you build:
+
+- `sudo apt install libssl-dev` on Debian or Ubuntu
+- `sudo dnf install openssl-devel` on Fedora
+- `brew install openssl` on macOS
+
+A program that never calls `http_get` or `http_send` does not need OpenSSL. The
+build adds `-lssl -lcrypto` only when the program asks for a URL. If the headers
+are missing, the build stops and says what to install.
+
+The server certificate is checked. `KYRE_CA_FILE=<file>` adds one more trusted
+certificate, which is useful for a server of your own.
+
+Redirects are followed up to 5 hops. A reply may be chunked. A second request to
+the same host and port reuses the open socket. There is no gzip and no proxy.

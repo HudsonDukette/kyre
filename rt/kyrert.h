@@ -1708,6 +1708,10 @@ static void kb_add(KBuf *b, const char *p, long long n) {
   b->n += n;
 }
 
+static void kb_adds(KBuf *b, const char *s) {
+  kb_add(b, s, (long long)strlen(s));
+}
+
 static void kb_c(KBuf *b, char c) { kb_need(b, 1); b->p[b->n++] = c; }
 
 typedef struct { const char *p; long long n, i; int bad; } KJson;
@@ -2019,15 +2023,15 @@ KX_HOT KVal kx_http_post(KVal host, KVal port, KVal path, KVal body, KVal ms_lim
   }
 
   KBuf req = {0};
-  kb_add(&req, "POST ", 5);
+  kb_adds(&req, "POST ");
   kb_add(&req, pa.p, pa.n);
-  kb_add(&req, " HTTP/1.0\r\nHost: ", 18);
+  kb_adds(&req, " HTTP/1.0\r\nHost: ");
   kb_add(&req, h.p, h.n);
-  kb_add(&req, "\r\nContent-Type: application/json\r\nContent-Length: ", 50);
+  kb_adds(&req, "\r\nContent-Type: application/json\r\nContent-Length: ");
   char lenbuf[32];
   snprintf(lenbuf, sizeof lenbuf, "%lld", bo.n);
   kb_add(&req, lenbuf, (long long)strlen(lenbuf));
-  kb_add(&req, "\r\nConnection: close\r\n\r\n", 23);
+  kb_adds(&req, "\r\nConnection: close\r\n\r\n");
   kb_add(&req, bo.p, bo.n);
 
   long long sent = 0;
@@ -2097,4 +2101,480 @@ KX_HOT KVal kx_http_post(KVal host, KVal port, KVal path, KVal body, KVal ms_lim
     kx_str("body"), kx_strn(in.p + head_end + 4, in.n - head_end - 4));
   free(in.p);
   return out;
+}
+/* ---------- HTTP and HTTPS: URLs, redirects, chunked, keep-alive ---------- */
+
+#ifdef KX_TLS
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <openssl/x509v3.h>
+#endif
+
+#define KX_MAX_REDIRECT 5
+
+/* One kept connection: a second request to the same host and port reuses the
+ * socket instead of opening another one. */
+typedef struct {
+  int fd;
+  int https;
+  int port;
+  char host[256];
+  void *ssl;
+} KConn;
+
+static KConn kx_ka = {-1, 0, 0, {0}, 0};
+
+typedef struct {
+  KConn *c;
+  char buf[8192];
+  long long n, at;
+  long long used;   /* bytes taken off the socket, for the body readers */
+} KReader;
+
+static void kx_conn_close(KConn *c) {
+#ifdef KX_TLS
+  if (c->ssl) {
+    SSL_shutdown((SSL *)c->ssl);
+    SSL_free((SSL *)c->ssl);
+    c->ssl = 0;
+  }
+#endif
+  if (c->fd >= 0) close(c->fd);
+  c->fd = -1;
+  c->host[0] = 0;
+}
+
+static long long kx_conn_read(KConn *c, char *p, long long n) {
+#ifdef KX_TLS
+  if (c->ssl) {
+    int k = SSL_read((SSL *)c->ssl, p, (int)n);
+    if (k <= 0) return -1;
+    return k;
+  }
+#endif
+  return recv(c->fd, p, (size_t)n, 0);
+}
+
+static long long kx_conn_write(KConn *c, const char *p, long long n) {
+#ifdef KX_TLS
+  if (c->ssl) {
+    int k = SSL_write((SSL *)c->ssl, p, (int)n);
+    if (k <= 0) return -1;
+    return k;
+  }
+#endif
+  return send(c->fd, p, (size_t)n, 0);
+}
+
+/* a URL as its parts. Defaults the port from the scheme. */
+static KVal kx_url_parts(const char *u, long long n, char *host, int *port,
+                         char *path, long long cap, int *https, long long line) {
+  long long i = 0;
+  *https = 0;
+  if (n >= 8 && memcmp(u, "https://", 8) == 0) {
+    *https = 1;
+    i = 8;
+  } else if (n >= 7 && memcmp(u, "http://", 7) == 0) {
+    i = 7;
+  } else {
+    return kx_err(kx_str("give a URL that starts with http:// or https://"), line);
+  }
+  *port = *https ? 443 : 80;
+  long long h = 0;
+  while (i < n && u[i] != ':' && u[i] != '/' && u[i] != '?' && h < 255) host[h++] = u[i++];
+  host[h] = 0;
+  if (h == 0) return kx_err(kx_str("the URL has no host"), line);
+  if (i < n && u[i] == ':') {
+    long long p = 0;
+    i++;
+    while (i < n && u[i] >= '0' && u[i] <= '9') {
+      p = p * 10 + (u[i] - '0');
+      i++;
+    }
+    if (p <= 0 || p > 65535) return kx_err(kx_str("the URL has a bad port"), line);
+    *port = (int)p;
+  }
+  long long q = 0;
+  if (i < n && u[i] == '/') {
+    while (i < n && q < cap - 1) path[q++] = u[i++];
+  } else if (i < n && u[i] == '?') {
+    path[q++] = '/';
+    while (i < n && q < cap - 1) path[q++] = u[i++];
+  } else {
+    path[q++] = '/';
+  }
+  path[q] = 0;
+  return kx_nil();
+}
+
+#ifdef KX_TLS
+static SSL_CTX *kx_ssl_ctx = 0;
+
+static SSL_CTX *kx_ssl_get_ctx(void) {
+  if (kx_ssl_ctx) return kx_ssl_ctx;
+  SSL_library_init();
+  SSL_load_error_strings();
+  const SSL_METHOD *m = TLS_client_method();
+  SSL_CTX *ctx = SSL_CTX_new(m);
+  if (!ctx) return 0;
+  /* A server certificate is checked by default. A CA file in KYRE_CA_FILE is
+   * added to the ones the machine already trusts. */
+  SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, 0);
+  SSL_CTX_set_default_verify_paths(ctx);
+  const char *ca = getenv("KYRE_CA_FILE");
+  if (ca && *ca) SSL_CTX_load_verify_locations(ctx, ca, 0);
+  SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  kx_ssl_ctx = ctx;
+  return ctx;
+}
+#endif
+
+static KVal kx_http_dial(KConn *c, const char *host, int port, int https, long long ms,
+                         long long line) {
+  if (c->fd >= 0 && c->https == https && c->port == port && strcmp(c->host, host) == 0)
+    return kx_nil();      /* the kept connection is the one we want */
+  kx_conn_close(c);
+  struct addrinfo hints, *res = 0;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  char portbuf[16];
+  snprintf(portbuf, sizeof portbuf, "%d", port);
+  if (getaddrinfo(host, portbuf, &hints, &res) != 0)
+    return kx_err(kx_concat(2, kx_str("cannot find host "), kx_str(host)), line);
+  int fd = -1;
+  for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd < 0) continue;
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+    close(fd);
+    fd = -1;
+  }
+  freeaddrinfo(res);
+  if (fd < 0) {
+    char buf[300];
+    snprintf(buf, sizeof buf, "cannot connect to %s:%d", host, port);
+    return kx_err(kx_str(buf), line);
+  }
+  c->fd = fd;
+  c->https = https;
+  c->port = port;
+  snprintf(c->host, sizeof c->host, "%s", host);
+  c->ssl = 0;
+  if (https) {
+#ifndef KX_TLS
+    kx_conn_close(c);
+    return kx_err(kx_str("https needs a build with OpenSSL: run kyre again"), line);
+#else
+    SSL_CTX *ctx = kx_ssl_get_ctx();
+    if (!ctx) {
+      kx_conn_close(c);
+      return kx_err(kx_str("cannot start TLS"), line);
+    }
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) {
+      kx_conn_close(c);
+      return kx_err(kx_str("cannot start TLS"), line);
+    }
+    SSL_set_tlsext_host_name(ssl, host);
+    SSL_set_fd(ssl, fd);
+    SSL_set1_host(ssl, host);
+    if (SSL_connect(ssl) != 1) {
+      long long vr = SSL_get_verify_result(ssl);
+      char buf[400];
+      if (vr != X509_V_OK) {
+        snprintf(buf, sizeof buf, "the certificate of %s is not trusted: %s",
+                 host, X509_verify_cert_error_string(vr));
+      } else {
+        unsigned long e = ERR_get_error();
+        snprintf(buf, sizeof buf, "TLS with %s failed: %s", host,
+                 e ? ERR_error_string(e, 0) : "the server closed the connection");
+      }
+      SSL_free(ssl);
+      kx_conn_close(c);
+      return kx_err(kx_str(buf), line);
+    }
+    if (SSL_get_verify_result(ssl) != X509_V_OK) {
+      char buf[400];
+      snprintf(buf, sizeof buf, "the certificate of %s is not trusted: %s", host,
+               X509_verify_cert_error_string(SSL_get_verify_result(ssl)));
+      SSL_free(ssl);
+      kx_conn_close(c);
+      return kx_err(kx_str(buf), line);
+    }
+    c->ssl = ssl;
+#endif
+  }
+  return kx_nil();
+}
+
+/* fill the reader's buffer; 0 means the other side is done */
+static int kx_rd_fill(KReader *r) {
+  long long got = kx_conn_read(r->c, r->buf, (long long)sizeof r->buf);
+  if (got <= 0) {
+    r->n = 0;
+    r->at = 0;
+    return 0;
+  }
+  r->n = got;
+  r->at = 0;
+  return 1;
+}
+
+/* one byte at a time until CRLF, keeping the rest of the buffer */
+static int kx_rd_line(KReader *r, KBuf *out) {
+  for (;;) {
+    if (r->at >= r->n && !kx_rd_fill(r)) return 0;
+    char c = r->buf[r->at++];
+    if (c == '\n') {
+      if (out->n && out->p[out->n - 1] == '\r') out->n--;
+      if (!out->p) kb_add(out, "", 0);
+      return 1;
+    }
+    kb_add(out, &c, 1);
+  }
+}
+
+/* take exactly n bytes from the reader, whatever the buffer holds */
+static int kx_rd_bytes(KReader *r, KBuf *out, long long n) {
+  while (n > 0) {
+    if (r->at >= r->n && !kx_rd_fill(r)) return 0;
+    long long take = r->n - r->at;
+    if (take > n) take = n;
+    kb_add(out, r->buf + r->at, take);
+    r->at += take;
+    n -= take;
+  }
+  return 1;
+}
+
+static int kx_rd_rest(KReader *r, KBuf *out) {
+  for (;;) {
+    if (r->at < r->n) {
+      kb_add(out, r->buf + r->at, r->n - r->at);
+      r->at = r->n;
+    }
+    if (!kx_rd_fill(r)) return 1;
+  }
+}
+
+/* chunked transfer decoding: sizes in hex, then the data, until a 0 chunk */
+static int kx_rd_chunked(KReader *r, KBuf *out) {
+  for (;;) {
+    KBuf line = {0};
+    if (!kx_rd_line(r, &line)) return 0;
+    long long size = 0;
+    long long i = 0;
+    while (i < line.n && line.p[i] != ';') {
+      char c = line.p[i];
+      long long d;
+      if (c >= '0' && c <= '9') d = c - '0';
+      else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+      else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+      else break;
+      size = size * 16 + d;
+      i++;
+    }
+    if (line.p) free(line.p);
+    if (size <= 0) {
+      KBuf last = {0};
+      kx_rd_line(r, &last);   /* the empty line after the last chunk */
+      if (last.p) free(last.p);
+      return 1;
+    }
+    if (!kx_rd_bytes(r, out, size)) return 0;
+    KBuf crlf = {0};
+    if (!kx_rd_line(r, &crlf)) return 0;
+    if (crlf.p) free(crlf.p);
+  }
+}
+
+/* host header text */
+static void kx_host_header(char *out, long long cap, const char *host, int port, int https) {
+  if ((https && port == 443) || (!https && port == 80)) snprintf(out, (size_t)cap, "%s", host);
+  else snprintf(out, (size_t)cap, "%s:%d", host, port);
+}
+
+static void kx_h_lower(char *p, long long n) {
+  for (long long i = 0; i < n; i++)
+    if (p[i] >= 'A' && p[i] <= 'Z') p[i] = (char)(p[i] - 'A' + 'a');
+}
+
+/* One request, following redirects and decoding chunked bodies. The reply is a
+ * map: status, headers, body, url. */
+static KVal kx_http_do(KVal method_v, KVal url_v, KVal body_v, long long ms,
+                       long long line) {
+  KStr method = kx_str_of_val(method_v);
+  KStr body = kx_str_of_val(body_v);
+  KStr url = kx_str_of_val(url_v);
+  if (ms <= 0) ms = 30000;
+  char cur[4096];
+  if (url.n >= (long long)sizeof cur) return kx_err(kx_str("the URL is too long"), line);
+  memcpy(cur, url.p, (size_t)url.n);
+  cur[url.n] = 0;
+
+  for (int hop = 0; hop <= KX_MAX_REDIRECT; hop++) {
+    char host[256], path[3072];
+    int port, https;
+    KVal bad = kx_url_parts(cur, (long long)strlen(cur), host, &port, path,
+                            (long long)sizeof path, &https, line);
+    if (kx_is_err(bad)) return bad;
+    bad = kx_http_dial(&kx_ka, host, port, https, ms, line);
+    if (kx_is_err(bad)) return bad;
+
+    char hosth[300];
+    kx_host_header(hosth, (long long)sizeof hosth, host, port, https);
+    KBuf req = {0};
+    kb_add(&req, method.p, method.n);
+    kb_adds(&req, " ");
+    kb_add(&req, path, (long long)strlen(path));
+    kb_adds(&req, " HTTP/1.1\r\nHost: ");
+    kb_add(&req, hosth, (long long)strlen(hosth));
+    kb_adds(&req, "\r\nConnection: keep-alive\r\nAccept: application/json\r\n");
+    kb_adds(&req, "User-Agent: kyre\r\n");
+    if (body.n) {
+      char lenbuf[32];
+      snprintf(lenbuf, sizeof lenbuf, "%lld", body.n);
+      kb_adds(&req, "Content-Type: application/json\r\nContent-Length: ");
+      kb_add(&req, lenbuf, (long long)strlen(lenbuf));
+      kb_adds(&req, "\r\n");
+    } else if (method.n == 4 && memcmp(method.p, "POST", 4) == 0) {
+      kb_adds(&req, "Content-Length: 0\r\n");
+    }
+    kb_adds(&req, "\r\n");
+    if (body.n) kb_add(&req, body.p, body.n);
+
+    long long sent = 0;
+    while (sent < req.n) {
+      long long w = kx_conn_write(&kx_ka, req.p + sent, req.n - sent);
+      if (w <= 0) break;
+      sent += w;
+    }
+    if (req.p) free(req.p);
+    if (sent < req.n) {
+      kx_conn_close(&kx_ka);
+      return kx_err(kx_str("the server did not take the whole request"), line);
+    }
+
+    KReader rd;
+    memset(&rd, 0, sizeof rd);
+    rd.c = &kx_ka;
+    KBuf lineb = {0};
+    if (!kx_rd_line(&rd, &lineb)) {
+      kx_conn_close(&kx_ka);
+      return kx_err(kx_str("the server sent nothing back"), line);
+    }
+    long long status = 0;
+    for (long long i = 0; i < lineb.n; i++) {
+      if (lineb.p[i] == ' ') {
+        status = strtoll(lineb.p + i + 1, 0, 10);
+        break;
+      }
+    }
+    if (lineb.p) free(lineb.p);
+    if (status < 100 || status > 599) {
+      kx_conn_close(&kx_ka);
+      return kx_err(kx_str("the reply has no status code"), line);
+    }
+
+    KMap *hm = kx_map_new();
+    long long clen = -1, chunked = 0, closeit = 0;
+    for (;;) {
+      KBuf h = {0};
+      if (!kx_rd_line(&rd, &h)) {
+        if (h.p) free(h.p);
+        kx_conn_close(&kx_ka);
+        return kx_err(kx_str("the reply stopped in its headers"), line);
+      }
+      if (h.n == 0) {
+        if (h.p) free(h.p);
+        break;
+      }
+      long long colon = -1;
+      for (long long i = 0; i < h.n; i++)
+        if (h.p[i] == ':') {
+          colon = i;
+          break;
+        }
+      if (colon > 0) {
+        long long v = colon + 1;
+        while (v < h.n && h.p[v] == ' ') v++;
+        kx_h_lower(h.p, colon);
+        KVal key = kx_strn(h.p, colon);
+        KVal val = kx_strn(h.p + v, h.n - v);
+        kx_map_set(hm, key, val);
+        if (colon == 14 && memcmp(h.p, "content-length", 14) == 0)
+          clen = strtoll(h.p + v, 0, 10);
+        else if (colon == 17 && memcmp(h.p, "transfer-encoding", 17) == 0) {
+          for (long long i = v; i + 7 <= h.n; i++)
+            if (memcmp(h.p + i, "chunked", 7) == 0) chunked = 1;
+        } else if (colon == 10 && memcmp(h.p, "connection", 10) == 0) {
+          for (long long i = v; i + 5 <= h.n; i++)
+            if (memcmp(h.p + i, "close", 5) == 0) closeit = 1;
+        }
+      }
+      if (h.p) free(h.p);
+    }
+
+    int keep = !closeit;
+    KBuf out = {0};
+    kx_rd_bytes(&rd, &out, 0);      /* nothing, but keeps the shape clear */
+    if (chunked) {
+      if (!kx_rd_chunked(&rd, &out)) keep = 0;
+    } else if (clen >= 0) {
+      if (!kx_rd_bytes(&rd, &out, clen)) keep = 0;
+    } else {
+      kx_rd_rest(&rd, &out);
+      keep = 0;                     /* no length: the end of the body is the end of the socket */
+    }
+    if (!keep) kx_conn_close(&kx_ka);
+
+    /* a redirect: read Location and go again */
+    int is_redir = (status == 301 || status == 302 || status == 303 || status == 307 || status == 308);
+    if (is_redir && hop < KX_MAX_REDIRECT) {
+      KVal loc = kx_map_get(hm, kx_str("location"));
+      if (loc.t == T_STR) {
+        char next[4096];
+        snprintf(next, (size_t)sizeof next, "%.*s", (int)loc.u.s.n, loc.u.s.p);
+        if (next[0] == '/') {
+          char base[1024];
+          kx_host_header(base, (long long)sizeof base, host, port, https);
+          snprintf(cur, sizeof cur, "%s://%s%s", https ? "https" : "http", base, next);
+        } else {
+          memcpy(cur, next, strlen(next) + 1);
+        }
+        if (out.p) free(out.p);
+        continue;
+      }
+    }
+    if (is_redir && hop == KX_MAX_REDIRECT) {
+      if (out.p) free(out.p);
+      return kx_err(kx_str("too many redirects"), line);
+    }
+
+    KVal res = kx_map_of(4,
+      kx_str("status"), kx_int(status),
+      kx_str("headers"), kx_map_val(hm),
+      kx_str("body"), kx_strn(out.p ? out.p : "", out.n),
+      kx_str("url"), kx_strn(cur, (long long)strlen(cur)));
+    if (out.p) free(out.p);
+    return res;
+  }
+  return kx_err(kx_str("too many redirects"), line);
+}
+
+/* http_get(url, ms) and http_send(method, url, body, ms) */
+KX_HOT KVal kx_http_get(KVal url, KVal ms, long long line) {
+  long long limit = ms.t == T_NIL ? 30000 : (ms.t == T_FLT ? (long long)ms.u.d : kx_as_int(ms, line));
+  return kx_http_do(kx_str("GET"), url, kx_str(""), limit, line);
+}
+
+KX_HOT KVal kx_http_send(KVal method, KVal url, KVal body, KVal ms, long long line) {
+  long long limit = ms.t == T_NIL ? 30000 : (ms.t == T_FLT ? (long long)ms.u.d : kx_as_int(ms, line));
+  return kx_http_do(method, url, body, limit, line);
 }
