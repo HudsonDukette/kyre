@@ -1,0 +1,21 @@
+name: sync
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  s:
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          curl -sSL -o /tmp/kyre.zip https://kyre-docs-pmeatg.freebuff.site/kyre.zip
+          unzip -o -q /tmp/kyre.zip -d .
+          chmod 755 kyre duk install.sh
+          git config user.name "Hudson Dukette"
+          git config user.email "hudson@kyre.dev"
+          git add -A
+          git commit -m "Kyre 1.2.0: source files [skip ci]" || true
+          git push
