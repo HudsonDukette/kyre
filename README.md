@@ -4,7 +4,7 @@ A small, fast programming language built for code written by AI.
 
 By **Hudson Dukette**.
 
-Version 0.10.0. Docs: https://kyre-docs-pmeatg.freebuff.site
+Version 1.0.0. Docs: https://kyre-docs-pmeatg.freebuff.site
 
 Kyre aims at three things:
 
@@ -73,10 +73,10 @@ opt-level=3 -C target-cpu=native`.
 
 | task | Kyre | Python | Rust | Kyre vs Python | Kyre vs Rust |
 |---|---|---|---|---|---|
-| loop, 5M hash rounds | 21.3 ms | 400.5 ms | 17.8 ms | 18.8x faster | 1.20x slower |
-| fib(30) | 1.20 ms | 103.7 ms | 2.06 ms | 86.4x faster | 1.71x faster |
-| sieve to 1,000,000 | 128.4 ms | 4480 ms | 147.2 ms | 34.9x faster | 1.15x faster |
-| word count | 0.048 ms | 0.333 ms | 0.049 ms | 6.9x faster | level |
+| loop, 5M hash rounds | 16.3 ms | 423.0 ms | 16.0 ms | 26.0x faster | level |
+| fib(30) | 1.27 ms | 97.3 ms | 1.92 ms | 76.4x faster | 1.51x faster |
+| sieve to 1,000,000 | 134.2 ms | 4802 ms | 123.7 ms | 35.8x faster | 1.08x slower |
+| word count | 0.048 ms | 0.300 ms | 0.049 ms | 6.2x faster | level |
 
 Kyre is faster than Python on all four tasks, faster than Rust on `fib` and the
 sieve, and level with Rust on the counting loop. The machine moves by 10 to 25
@@ -113,13 +113,60 @@ six in Python.
 | path | what it is |
 |---|---|
 | `kyre`, `duk` | the commands (`duk` is the old short name, same compiler) |
-| `kyre.py` | the whole compiler: 2,538 lines |
-| `rt/kyrert.h` | the C runtime every program uses: 1,650 lines |
+| `kyre.py` | the whole compiler: 2,565 lines |
+| `rt/kyrert.h` | the C runtime every program uses: 1,928 lines |
 | `lib/std.kyre` | the standard library, written in Kyre |
 | `docs/` | the manual: install, first program, syntax, library, comparison |
 | `bench/` | the same four tasks in Kyre, Python and Rust, and `run.py` |
-| `tests/` | 199 tests, run with `kyre test` |
-| `examples/` | a Markov text generator and a word-frequency CLI, in Kyre and in Python |
+| `tests/` | 216 tests, run with `kyre test` |
+| `examples/` | a Markov generator, a word-frequency CLI and a JSONL extractor, each with a Python twin |
+
+## Kyre 1.0
+
+Version 1.0 means the language is complete enough to write real programs, and
+the parts that are here do not change under you: the syntax, the types, the
+library, the error values and the JSON calls. Two real programs at 3.8x and
+6.5x Python's speed, and one at 30.8x, are in `examples/`.
+
+What 1.0 includes: structs with plain field reads, named functions as values,
+`map`/`filter`, blocks of one statement on one line, error values, `read(path)`,
+`json_parse` and `json_emit`, raw strings, `use` with `lib/std.kyre`, and 216
+tests.
+
+What 1.0 does not have, and is honest about:
+
+- Memory is never freed. A long-running program grows. There is no arena and no
+  collector yet.
+- No threads, sockets or HTTP. `read(path)` is the only file call, and there is
+  no way to write a file.
+- `kyre run` compiles the C first, so it starts in about 0.7 to 0.9 s. Use
+  `kyre build` once and run the binary when start-up matters.
+- A module cannot keep its own top-level values.
+
+## New in 1.0.0
+
+- **A map key keeps the kind it was stored with.** `keys()` gave text back for
+  every key, so number keys sorted as text. Now the table keeps the key as it
+  came in:
+
+```kyre
+m = {}
+m[10] = "ten"
+m[9] = "nine"
+m[2] = "two"
+p keys(m)          # [2, 9, 10]
+p type(keys(m)[0]) # int
+```
+
+- **JSON, as two calls.** `json_parse(text)` gives the value or an error value
+  that names the byte. `json_emit(value)` gives one line of JSON text. Objects,
+  lists, text, numbers, `true`, `false` and `nil` are covered.
+- **Raw strings `'...'`** hold text as it is: no escapes and no `{ }` parts, so
+  JSON sits in Kyre code as JSON.
+- **`examples/extract.kyre`**: reads a JSONL file of 1,000 records, pulls a
+  field, builds a prompt, and writes JSONL. 3.9 ms against Python's 120.3 ms:
+  30.8x faster. See [docs/examples.md](docs/examples.md).
+- 216 tests, run with `kyre test`.
 
 ## New in 0.10.0
 
@@ -252,10 +299,10 @@ kyre: runtime error at hello.kyre line 3: cannot add a function and a number
 
 ## Roadmap
 
-1. A map key that is a number comes back from `keys()` as text, because the
-   table keeps the bytes of every key. Sorting such keys sorts text.
-2. Memory is never freed today: add an arena or a collector.
-3. `for q in points` needs the compiler to see the kind of the list. A list
+1. Memory is never freed today: add an arena or a collector.
+2. A module cannot keep its own top-level values.
+3. There is no way to write a file except stdout, and no threads or sockets.
+4. `for q in points` needs the compiler to see the kind of the list. A list
    handed back by a function that has no annotation still stops at the field
    read.
 

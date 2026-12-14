@@ -20,7 +20,7 @@ import shutil
 import sys
 import subprocess
 
-VERSION = "0.10.0"
+VERSION = "1.0.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RT_DIR = os.path.join(HERE, "rt")
 LIB_DIR = os.path.join(HERE, "lib")
@@ -130,6 +130,26 @@ def lex(src, fname):
         if c == "#":
             while i < n and src[i] != "\n":
                 i += 1
+            continue
+        if c == "'":
+            # 'raw text': no escapes and no { } parts, so JSON and code sit in
+            # a Kyre string as they are
+            i += 1
+            sline = line
+            buf = []
+            while True:
+                if i >= n:
+                    raise KyreError("this string never ends", sline, fname)
+                ch = src[i]
+                if ch == "'":
+                    i += 1
+                    break
+                if ch == "\n":
+                    line += 1
+                buf.append(ch)
+                i += 1
+            toks.append(("str", [("lit", "".join(buf))], sline))
+            htok = True
             continue
         if c == '"':
             parts = []
@@ -272,7 +292,7 @@ BUILTIN_NAMES = {
     "type", "ms", "split", "join", "upper", "lower", "trim", "sort",
     "reverse", "push", "pop", "keys", "vals", "has", "del", "sum",
     "min", "max", "abs", "sqrt", "floor", "ceil",     "list", "map", "input",
-    "argv", "args", "argc", "filter", "err", "is_err", "errmsg", "read",
+    "argv", "args", "argc", "filter", "err", "is_err", "errmsg", "read", "json_parse", "json_emit",
 }
 
 
@@ -862,6 +882,7 @@ BUILTIN_RET = {
     "list": DYN, "map": DYN, "input": DYN, "in": INT, "filter": DYN,
     "argv": DYN, "args": DYN, "argc": INT,
     "err": DYN, "is_err": BOOL, "errmsg": DYN, "read": DYN,
+    "json_parse": DYN, "json_emit": DYN,
 }
 
 
@@ -2027,6 +2048,12 @@ class Gen:
         if name == "read":
             need(1)
             return "kx_read(%s, %d)" % (d[0], line), DYN
+        if name == "json_parse":
+            need(1)
+            return "kx_json_parse(%s, %d)" % (d[0], line), DYN
+        if name == "json_emit":
+            need(1)
+            return "kx_json_emit(%s, %d)" % (d[0], line), DYN
         if name == "ms":
             need(0)
             return "kx_ms()", FLT

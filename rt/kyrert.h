@@ -78,6 +78,8 @@ typedef struct {
                  * with one load instead of a walk along the bytes */
   char *k;      /* the key's bytes, borrowed, never copied */
   KVal v;       /* the value, stored here: no second allocation */
+  KVal k0;      /* the key as it came in, so keys() gives back a number as a
+                 * number and sorts it as a number */
 } KEnt;
 
 struct KMap {
@@ -557,6 +559,7 @@ KX_HOT void kx_map_set(KMap *m, KVal key, KVal v) {
     e->kn = k.n;
     e->k8 = w;
     e->k = k.p; /* the key's own bytes, not a copy of them */
+    e->k0 = key;
     m->n++;
   }
   e->v = v;
@@ -581,6 +584,7 @@ static void kx_map_grow(KMap *m, long long want) {
       e->kn = old[i].kn;
       e->k8 = old[i].k8;
       e->v = old[i].v;
+      e->k0 = old[i].k0;
       m->n++;
       m->used++;
     }
@@ -617,6 +621,7 @@ KX_HOT void kx_map_bump(KVal mv, KVal key, long long base, long long line) {
     e->kn = k.n;
     e->k8 = w;
     e->k = k.p;
+    e->k0 = key;
     m->n++;
     cur = kx_int(base);
   }
@@ -661,7 +666,7 @@ static int kx_cmp_qsort(const void *pa, const void *pb) {
 static KVal kx_map_keys(KMap *m) {
   KList *l = kx_list_new();
   for (long long i = 0; i < m->cap; i++) {
-    if (m->e[i].h > 1) kx_list_push(l, kx_str_view(m->e[i].k, m->e[i].kn));
+    if (m->e[i].h > 1) kx_list_push(l, m->e[i].k0);
   }
   qsort(l->a, (size_t)l->n, sizeof(KVal), kx_cmp_qsort);
   return kx_list_val(l);
@@ -1310,7 +1315,9 @@ static void kx_print(KVal v) {
     for (long long i = 0; i < ks.u.l->n; i++) {
       if (i) fputs(", ", stdout);
       KVal k = ks.u.l->a[i];
-      fwrite(k.u.s.p, 1, (size_t)k.u.s.n, stdout);
+      /* a key can be any value: text prints bare, a number as a number */
+      if (k.t == T_STR) fwrite(k.u.s.p, 1, (size_t)k.u.s.n, stdout);
+      else kx_print(k);
       fputs(": ", stdout);
       kx_print(kx_map_get(v.u.m, k));
     }
@@ -1647,4 +1654,275 @@ KX_HOT KVal kx_read(KVal path, long long line) {
   if (bad) return kx_err(kx_concat(2, kx_str("cannot read "), kx_str(ps.p)), line);
   buf[n] = 0;
   return kx_str_take(buf, n);
+}
+
+/* ---------- JSON ---------- */
+
+/* A small buffer that grows, for text this program is about to make. */
+typedef struct { char *p; long long n, cap; } KBuf;
+
+static void kb_need(KBuf *b, long long more) {
+  if (b->n + more <= b->cap) return;
+  long long cap = b->cap ? b->cap : 64;
+  while (cap < b->n + more) cap *= 2;
+  char *np = (char *)kx_alloc((size_t)cap);
+  if (b->n) memcpy(np, b->p, (size_t)b->n);
+  if (b->p) free(b->p);
+  b->p = np;
+  b->cap = cap;
+}
+
+static void kb_add(KBuf *b, const char *p, long long n) {
+  kb_need(b, n);
+  memcpy(b->p + b->n, p, (size_t)n);
+  b->n += n;
+}
+
+static void kb_c(KBuf *b, char c) { kb_need(b, 1); b->p[b->n++] = c; }
+
+typedef struct { const char *p; long long n, i; int bad; } KJson;
+
+static void kx_j_ws(KJson *j) {
+  while (j->i < j->n) {
+    char c = j->p[j->i];
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') j->i++;
+    else break;
+  }
+}
+
+static int kx_j_lit(KJson *j, const char *w) {
+  long long k = (long long)strlen(w);
+  if (j->i + k <= j->n && memcmp(j->p + j->i, w, (size_t)k) == 0) {
+    j->i += k;
+    return 1;
+  }
+  return 0;
+}
+
+static void kx_j_utf8(KBuf *b, unsigned cp) {
+  if (cp < 0x80) kb_c(b, (char)cp);
+  else if (cp < 0x800) {
+    kb_c(b, (char)(0xC0 | (cp >> 6)));
+    kb_c(b, (char)(0x80 | (cp & 0x3F)));
+  } else {
+    kb_c(b, (char)(0xE0 | (cp >> 12)));
+    kb_c(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
+    kb_c(b, (char)(0x80 | (cp & 0x3F)));
+  }
+}
+
+static int kx_j_hex4(KJson *j, unsigned *out) {
+  unsigned v = 0;
+  for (int k = 0; k < 4; k++) {
+    if (j->i >= j->n) return 0;
+    char c = j->p[j->i++];
+    v <<= 4;
+    if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+    else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+    else return 0;
+  }
+  *out = v;
+  return 1;
+}
+
+static KVal kx_j_value(KJson *j);
+
+static KVal kx_j_string(KJson *j) {
+  KBuf b = {0};
+  j->i++; /* the opening quote */
+  for (;;) {
+    if (j->i >= j->n) { j->bad = 1; break; }
+    char c = j->p[j->i++];
+    if (c == '"') break;
+    if (c != '\\') { kb_c(&b, c); continue; }
+    if (j->i >= j->n) { j->bad = 1; break; }
+    char e = j->p[j->i++];
+    switch (e) {
+    case '"': kb_c(&b, '"'); break;
+    case '\\': kb_c(&b, '\\'); break;
+    case '/': kb_c(&b, '/'); break;
+    case 'b': kb_c(&b, '\b'); break;
+    case 'f': kb_c(&b, '\f'); break;
+    case 'n': kb_c(&b, '\n'); break;
+    case 'r': kb_c(&b, '\r'); break;
+    case 't': kb_c(&b, '\t'); break;
+    case 'u': {
+      unsigned cp;
+      if (!kx_j_hex4(j, &cp)) { j->bad = 1; break; }
+      if (cp >= 0xD800 && cp <= 0xDBFF && j->i + 1 < j->n &&
+          j->p[j->i] == '\\' && j->p[j->i + 1] == 'u') {
+        long long save = j->i;
+        j->i += 2;
+        unsigned lo;
+        if (kx_j_hex4(j, &lo) && lo >= 0xDC00 && lo <= 0xDFFF)
+          cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+        else j->i = save;
+      }
+      kx_j_utf8(&b, cp);
+      break;
+    }
+    default: j->bad = 1; break;
+    }
+    if (j->bad) break;
+  }
+  if (j->bad) { if (b.p) free(b.p); return kx_nil(); }
+  if (!b.p) return kx_str("");
+  return kx_str_take(b.p, b.n);
+}
+
+static KVal kx_j_number(KJson *j) {
+  long long start = j->i;
+  int flt = 0;
+  if (j->i < j->n && (j->p[j->i] == '-' || j->p[j->i] == '+')) j->i++;
+  while (j->i < j->n) {
+    char c = j->p[j->i];
+    if (c >= '0' && c <= '9') j->i++;
+    else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
+      if (c == '.' || c == 'e' || c == 'E') flt = 1;
+      j->i++;
+    } else break;
+  }
+  if (j->i == start) { j->bad = 1; return kx_nil(); }
+  char buf[64];
+  long long len = j->i - start;
+  if (len > 63) { j->bad = 1; return kx_nil(); }
+  memcpy(buf, j->p + start, (size_t)len);
+  buf[len] = 0;
+  if (flt) return kx_flt(strtod(buf, 0));
+  return kx_int(strtoll(buf, 0, 10));
+}
+
+static KVal kx_j_value(KJson *j) {
+  kx_j_ws(j);
+  if (j->i >= j->n) { j->bad = 1; return kx_nil(); }
+  char c = j->p[j->i];
+  if (c == '{') {
+    j->i++;
+    KMap *m = kx_map_new();
+    kx_j_ws(j);
+    if (j->i < j->n && j->p[j->i] == '}') { j->i++; return kx_map_val(m); }
+    for (;;) {
+      kx_j_ws(j);
+      if (j->i >= j->n || j->p[j->i] != '"') { j->bad = 1; return kx_nil(); }
+      KVal k = kx_j_string(j);
+      if (j->bad) return kx_nil();
+      kx_j_ws(j);
+      if (j->i >= j->n || j->p[j->i] != ':') { j->bad = 1; return kx_nil(); }
+      j->i++;
+      KVal v = kx_j_value(j);
+      if (j->bad) return kx_nil();
+      kx_map_set(m, k, v);
+      kx_j_ws(j);
+      if (j->i < j->n && j->p[j->i] == ',') { j->i++; continue; }
+      if (j->i < j->n && j->p[j->i] == '}') { j->i++; break; }
+      j->bad = 1;
+      return kx_nil();
+    }
+    return kx_map_val(m);
+  }
+  if (c == '[') {
+    j->i++;
+    KList *l = kx_list_new();
+    kx_j_ws(j);
+    if (j->i < j->n && j->p[j->i] == ']') { j->i++; return kx_list_val(l); }
+    for (;;) {
+      KVal v = kx_j_value(j);
+      if (j->bad) return kx_nil();
+      kx_list_push(l, v);
+      kx_j_ws(j);
+      if (j->i < j->n && j->p[j->i] == ',') { j->i++; continue; }
+      if (j->i < j->n && j->p[j->i] == ']') { j->i++; break; }
+      j->bad = 1;
+      return kx_nil();
+    }
+    return kx_list_val(l);
+  }
+  if (c == '"') return kx_j_string(j);
+  if (kx_j_lit(j, "true")) return kx_bool(1);
+  if (kx_j_lit(j, "false")) return kx_bool(0);
+  if (kx_j_lit(j, "null")) return kx_nil();
+  return kx_j_number(j);
+}
+
+/* json_parse(text) -- the value, or an error value that names the byte. */
+KX_HOT KVal kx_json_parse(KVal text, long long line) {
+  (void)line;
+  KStr s = kx_key_str(text);
+  KJson j = { s.p, s.n, 0, 0 };
+  KVal v = kx_j_value(&j);
+  if (!j.bad) {
+    kx_j_ws(&j);
+    if (j.i != j.n) j.bad = 1;
+  }
+  if (j.bad) {
+    char buf[80];
+    snprintf(buf, sizeof buf, "json: bad input near byte %lld", j.i);
+    return kx_err(kx_str(buf), 0);
+  }
+  return v;
+}
+
+static void kx_j_emit_into(KBuf *b, KVal v);
+
+static void kx_j_emit_text(KBuf *b, KStr s) {
+  static const char *hex = "0123456789abcdef";
+  kb_c(b, '"');
+  for (long long i = 0; i < s.n; i++) {
+    unsigned char c = (unsigned char)s.p[i];
+    if (c == '"') kb_add(b, "\\\"", 2);
+    else if (c == '\\') kb_add(b, "\\\\", 2);
+    else if (c == '\n') kb_add(b, "\\n", 2);
+    else if (c == '\r') kb_add(b, "\\r", 2);
+    else if (c == '\t') kb_add(b, "\\t", 2);
+    else if (c < 0x20) {
+      char e[6] = { '\\', 'u', '0', '0', hex[(c >> 4) & 15], hex[c & 15] };
+      kb_add(b, e, 6);
+    } else kb_c(b, (char)c);
+  }
+  kb_c(b, '"');
+}
+
+static void kx_j_emit_into(KBuf *b, KVal v) {
+  char buf[64];
+  switch (v.t) {
+  case T_NIL: kb_add(b, "null", 4); return;
+  case T_ERR: kb_add(b, "null", 4); return;
+  case T_BOOL: kb_add(b, v.u.i ? "true" : "false", v.u.i ? 4 : 5); return;
+  case T_INT: snprintf(buf, sizeof buf, "%lld", v.u.i); kb_add(b, buf, (long long)strlen(buf)); return;
+  case T_FLT: kx_fmt_flt(v.u.d, buf, sizeof buf); kb_add(b, buf, (long long)strlen(buf)); return;
+  case T_STR: kx_j_emit_text(b, v.u.s); return;
+  case T_LIST:
+    kb_c(b, '[');
+    for (long long i = 0; i < v.u.l->n; i++) {
+      if (i) kb_c(b, ',');
+      kx_j_emit_into(b, v.u.l->a[i]);
+    }
+    kb_c(b, ']');
+    return;
+  case T_MAP: {
+    kb_c(b, '{');
+    KVal ks = kx_map_keys(v.u.m);
+    for (long long i = 0; i < ks.u.l->n; i++) {
+      if (i) kb_c(b, ',');
+      KVal k = ks.u.l->a[i];
+      if (k.t == T_STR) kx_j_emit_text(b, k.u.s);
+      else kx_j_emit_text(b, kx_str_of_val(k));
+      kb_c(b, ':');
+      kx_j_emit_into(b, kx_map_get(v.u.m, k));
+    }
+    kb_c(b, '}');
+    return;
+  }
+  default: kb_add(b, "null", 4); return;
+  }
+}
+
+/* json_emit(value) -- one line of JSON text. */
+KX_HOT KVal kx_json_emit(KVal v, long long line) {
+  (void)line;
+  KBuf b = {0};
+  kx_j_emit_into(&b, v);
+  if (!b.p) return kx_str("");
+  return kx_str_take(b.p, b.n);
 }

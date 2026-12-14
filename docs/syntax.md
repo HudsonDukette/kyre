@@ -280,6 +280,26 @@ struct, for example points = [Point(1, 2), Point(3, 4)], or push records of one
 struct into it.
 ```
 
+## Raw strings
+
+A single-quoted string holds text as it is: no escapes and no `{ }` parts. JSON
+sits in Kyre code as JSON:
+
+```kyre
+rec = json_parse('{"name": "Ann", "n": 2}')
+p rec["name"]                    # Ann
+p json_emit({"n": [1, 2]})       # {"n":[1,2]}
+p 'a{b}\n'                      # a{b}\n
+```
+
+JSON text that comes from a file needs no quotes at all: `json_parse` takes the
+text. A broken file or a broken line gives an error value, not a crash:
+
+```kyre
+v = json_parse("{bad}")
+if is_err(v) p errmsg(v)
+```
+
 ## A block of one statement on one line
 
 `for`, `while` and `if` take one statement after the header, on the same line.

@@ -160,6 +160,32 @@ CASES = [
      "[P(x=1, y=1), P(x=2, y=2)]\n"),
     ("struct_type", "struct P\n  x: int\nq = P(1)\np type(q)\n", "P\n"),
 
+    # -- map keys keep the kind they were stored with
+    ("map_int_keys", "m = {}\nm[10] = 1\nm[9] = 2\nm[2] = 3\np keys(m)\n", "[2, 9, 10]\n"),
+    ("map_int_key_type", 'm = {1: "a"}\np type(keys(m)[0]), keys(m)[0]\n', "int 1\n"),
+    ("map_float_keys", 'm = {}\nm[1.5] = "x"\nm[0.5] = "y"\np keys(m), type(keys(m)[0])\n',
+     "[0.5, 1.5] float\n"),
+    ("map_text_keys", 'm = {"b": 1, "a": 2}\np keys(m), keys(m)[0]\n', '["a", "b"] a\n'),
+    ("map_mixed_keys", 'm = {}\nm["b"] = 1\nm[2] = 2\nm[true] = 3\np keys(m)\n', '[true, 2, "b"]\n'),
+    ("map_int_key_lookup", 'm = {}\nm[7] = "x"\np m[7], m[8], has(m, 7)\n', "x nil true\n"),
+    ("map_int_key_count", "c = {}\nfor w in [3, 1, 3] c[w] = (c[w] if has(c, w) else 0) + 1\np keys(c), c[3]\n",
+     "[1, 3] 2\n"),
+
+    # -- JSON
+    ("json_parse_object", 'p json_parse(\'{"a": 1, "b": "two"}\')\n', "{a: 1, b: two}\n"),
+    ("json_parse_list", "p json_parse('[1, true, 2.5]')\n", "[1, true, 2.5]\n"),
+    ("json_parse_nested", 'v = json_parse(\'{"in": [1, {"x": false}]}\')\np v["in"][1]["x"], v["in"][0]\n',
+     "false 1\n"),
+    ("json_parse_text", 'p json_parse(\'"hi"\'), type(json_parse(\'"hi"\'))\n', "hi string\n"),
+    ("json_parse_bad", "p is_err(json_parse('{bad}')), type(json_parse('{bad}'))\n",
+     "true error\n"),
+    ("json_parse_unclosed", "p is_err(json_parse('[1, 2'))\n", "true\n"),
+    ("json_emit_value", 'p json_emit({"a": 1, "b": [true, nil]})\n', '{"a":1,"b":[true,null]}\n'),
+    ("json_roundtrip", 'p json_emit(json_parse(\'{"n": 42, "s": "x"}\'))\n', '{"n":42,"s":"x"}\n'),
+    ("json_emit_escape", 'p json_emit("a\\"b")\n', '"a\\"b"\n'),
+    # -- a raw string holds JSON as it is
+    ("raw_string", "p 'a{b}\\n'\n", "a{b}\\n\n"),
+
     # -- one line blocks: a for, a while or an if with one statement after it
     ("one_line_for", "s = 0\nfor i in 0..4 s += i\np s\n", "6\n"),
     ("one_line_while", "n = 3\nwhile n > 0 n -= 1\np n\n", "0\n"),

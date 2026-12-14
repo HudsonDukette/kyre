@@ -1,0 +1,22 @@
+# extract.kyre: read a JSONL file, pull one field from each record, build a
+# prompt, and write a JSONL report of the prompt and how long it is.
+# This is the shape of a lot of AI work: rows of JSON in, rows of JSON out.
+#
+#   kyre run examples/extract.kyre records.jsonl
+
+args = argv()
+if not args
+  p "use: kyre run examples/extract.kyre FILE.jsonl"
+else
+  text = read(args[0])
+  if is_err(text)
+    p "cannot read " + args[0] + ": " + errmsg(text)
+  else
+    out = ""
+    for line in split(text, "\n")
+      if not len(line) continue
+      rec = json_parse(line)
+      if is_err(rec) continue
+      prompt = "Answer in one sentence. Question: " + str(rec["text"])
+      out += json_emit({"id": rec["id"], "len": len(prompt), "prompt": prompt}) + "\n"
+    write out

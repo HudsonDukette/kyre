@@ -32,90 +32,43 @@ The same command run twice, minutes apart:
 
 | task | Kyre ms | Python ms | Rust ms | Python / Kyre | Kyre / Rust |
 |---|---|---|---|---|---|
-| loop | 18.699 | 346.834 | 31.112 | 18.5x | 0.60x |
-| fib | 1.327 | 94.885 | 1.871 | 71.5x | 0.71x |
-| sieve | 132.648 | 4870.540 | 144.884 | 36.7x | 0.92x |
-| wordfreq | 0.056 | 0.318 | 0.052 | 5.7x | 1.08x |
+| loop | 28.894 | 401.422 | 21.574 | 13.9x | 1.34x |
+| fib | 1.248 | 150.885 | 3.850 | 120.9x | 0.32x |
+| sieve | 110.642 | 4701.819 | 94.490 | 42.5x | 1.17x |
+| wordfreq | 0.045 | 0.280 | 0.047 | 6.2x | 0.96x |
 
 | task | Kyre ms | Python ms | Rust ms | Python / Kyre | Kyre / Rust |
 |---|---|---|---|---|---|
-| loop | 21.256 | 400.505 | 17.757 | 18.8x | 1.20x |
-| fib | 1.201 | 103.745 | 2.059 | 86.4x | 0.58x |
-| sieve | 128.400 | 4480.474 | 147.221 | 34.9x | 0.87x |
-| wordfreq | 0.048 | 0.333 | 0.049 | 6.9x | 0.98x |
+| loop | 16.268 | 422.952 | 16.018 | 26.0x | 1.02x |
+| fib | 1.274 | 97.305 | 1.921 | 76.4x | 0.66x |
+| sieve | 134.207 | 4802.088 | 123.700 | 35.8x | 1.08x |
+| wordfreq | 0.048 | 0.300 | 0.049 | 6.2x | 0.98x |
 
 Read the last column as "how many times slower than Rust". Below 1.0 means
-faster. These two runs were on a busy machine: the Rust counting loop took 31.1
-ms in the first run and 17.8 ms in the second, so the ratios moved with the load
-and not with the code. Kyre is faster than Rust on `fib`, near level on the
-sieve and the word count, and 1.20x slower on the counting loop in the slower
-run. The word count is 0.05 ms, where the machine alone moves the answer by 10
-percent. Kyre is faster than Python on all four tasks.
+faster. The machine was busy: the Rust counting loop took 21.6 ms in the first
+run and 16.0 ms in the second, and the Rust sieve 94.5 ms against 123.7 ms, so
+the ratios moved with the load. Kyre is faster than Rust on `fib`, level on the
+word count, and between 1.02x and 1.34x slower on the loop and the sieve. Kyre
+is faster than Python on all four tasks.
 
 ## Before and after this round
 
-| task | Kyre 0.8.0 ms | Kyre 0.9.0 ms | Rust 0.8.0 | Rust 0.9.0 | Kyre / Rust 0.8.0 | Kyre / Rust 0.9.0 |
+| task | Kyre 0.10.0 ms | Kyre 1.0.0 ms | Rust 0.10.0 | Rust 1.0.0 | Kyre / Rust 0.10.0 | Kyre / Rust 1.0.0 |
 |---|---|---|---|---|---|---|
-| loop | 19.887 | 16.648 | 17.810 | 16.498 | 1.12x | 1.01x |
-| fib | 1.266 | 1.331 | 1.923 | 1.957 | 0.66x | 0.68x |
-| sieve | 102.564 | 95.362 | 101.782 | 97.619 | 1.01x | 0.98x |
-| wordfreq | 0.058 | 0.060 | 0.049 | 0.054 | 1.18x | 1.11x |
+| loop | 21.256 | 16.268 | 17.757 | 16.018 | 1.20x | 1.02x |
+| fib | 1.201 | 1.274 | 2.059 | 1.921 | 0.58x | 0.66x |
+| sieve | 128.400 | 134.207 | 147.221 | 123.700 | 0.87x | 1.08x |
+| wordfreq | 0.048 | 0.048 | 0.049 | 0.049 | 0.98x | 0.98x |
 
-This round did not touch the four benchmark programs. The compiler and the
-runtime grew by 51 and 50 lines. Both sides moved together, so this is the
-machine, not a change in speed.
+This round added JSON, the key kind in the map table and a raw string form. The
+four benchmark programs did not change, and both sides moved with the machine.
 
-## Code length
+## JSON and the JSONL demo
 
-One script counted every line of `bench/*.kyre`, `bench/*.py` and `bench/*.rs`:
-the lines that are not blank and not a comment, and the characters with the
-spaces taken out.
-
-| task | Kyre lines | Kyre chars | Python lines | Python chars | Rust lines | Rust chars |
-|---|---|---|---|---|---|---|
-| loop | 7 | 99 | 11 | 174 | 20 | 362 |
-| fib | 6 | 71 | 8 | 134 | 12 | 173 |
-| sieve | 14 | 155 | 17 | 217 | 24 | 285 |
-| wordfreq | 9 | 191 | 13 | 242 | 19 | 410 |
-| all four | 36 | 516 | 49 | 767 | 75 | 1230 |
-
-| against | lines | characters |
-|---|---|---|
-| Python | 26.5 % fewer | 32.7 % fewer |
-| Rust | 52.0 % fewer | 58.0 % fewer |
-
-The goal is 30 % shorter than Python. In characters Kyre is there, at 32.7 %. In
-lines it is not, at 26.5 %. The counting loop, `fib` and the word count are 36 %,
-25 % and 31 % fewer lines; the sieve is 18 %, because trial division needs a
-flag, a divisor and a break whatever the language.
-
-Where Kyre loses:
-
-- **Word counting, 79 % of Python's characters.** The map update
-  `c[w] = (c[w] if has(c, w) else 0) + 1` takes the same words in both
-  languages, and `sort(keys(c))` is as long as `sorted(counter.items())`.
-- **Small scripts have little to remove.** Python is one line per idea already,
-  so `loop` is 10 lines against 11. A 30 % cut needs a program with more shape:
-  types, a record, a loop with a field read.
-- **Characters favour Kyre more than lines**, because a line in Kyre holds more:
-  no `range(...)`, no `def`, no `for i in`. That is the same thing said twice.
-
-## A field read in a loop
-
-This round made `for q in points` then `q.x` compile when the compiler can see
-the kind of the list. The emitted C:
-
-```c
-g_s = kx_add(g_s, kx_int(((S_Point *)g_q.u.o)->f_x), 5);
-```
-
-One load of the record pointer, one load at a fixed offset. There is no name, no
-hash and no search, so a field read in a loop costs what a field read anywhere
-else costs.
-
-The kind is known when the list is written from records of one struct, either
-as `points = [Point(1, 2), Point(3, 4)]` or with `push(points, Point(1, 2))`.
-When it is not known, the compiler stops with the line, the reason and the fix.
+Two calls do the work an AI tool needs: `json_parse(text)` and
+`json_emit(value)`. `examples/extract.kyre` reads 1,000 JSONL records, pulls one
+field, builds a prompt and writes JSONL: 3.9 ms against Python's 120.3 ms, 30.8x
+faster. The details and the source are in [Examples](examples.md).
 
 ## Structs: what a field read costs
 
@@ -367,7 +320,7 @@ kyre test
 ```
 
 ```
-192 tests, 192 passed, 0 failed
+216 tests, 216 passed, 0 failed
 ```
 
 The suite builds and runs every case for real, including the ones that must

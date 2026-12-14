@@ -40,6 +40,8 @@ there. The second layer is a file, `lib/std.kyre`, and you load it with
 | `input()` | string | one line from the keyboard, without the newline |
 | `err(msg)` | an error | a value a function can hand back instead of stopping |
 | `read(path)` | string or error | the whole file as text, or an error when it cannot be opened |
+| `json_parse(text)` | any value, or error | JSON text in: objects, lists, text, numbers, `true`, `false`, `null` |
+| `json_emit(value)` | string | one line of JSON text from a value |
 | `is_err(v)` | bool | is this value an error |
 | `errmsg(v)` | string | the text inside an error, or `""` |
 
