@@ -158,12 +158,54 @@ then `KYRE_PATH`, then the Kyre `lib/` folder. A module holds functions. A
 function defined in your own file wins over an imported one with the same name.
 Two imported files that use each other in a loop is an error.
 
+## Function values
+
+`fn (x) => x * 2` makes a function you can hold in a name, put in a list or
+pass to another function. A longer body goes on the lines below:
+
+```kyre
+double = fn (x) => x * 2
+add1 = fn (x)
+  y = x + 1
+  y
+
+p double(4), add1(4)
+```
+
+`sort` takes one to say which value comes first:
+
+```kyre
+l = [3, 1, 2]
+sort(l, fn (a, b) => b - a)
+p l
+```
+
+A function value keeps a copy of every value it reads from the code around it,
+taken when it was made. A later change to that value cannot reach inside the
+function value:
+
+```kyre
+f make(n)
+  fn (x) => x + n
+
+add = make(10)
+p add(5)
+```
+
+That prints `15`. Values at the top of a file are globals, so a function value
+reads their current value when it runs. A name that a function value gives a
+new value to belongs to that function value; it does not change the name
+outside.
+
+A function value is a value like any other: `type(f)` is `fn`, `p f` prints
+`<fn>`, and `len(f)` is 0.
+
 ## Built-in functions
 
 `p`, `write`, `len`, `str`, `int`, `num`, `type`, `ms`, `split`, `join`,
 `upper`, `lower`, `trim`, `sort`, `reverse`, `push`, `pop`, `keys`, `vals`,
 `has`, `del`, `sum`, `min`, `max`, `abs`, `sqrt`, `floor`, `ceil`, `list`,
-`map`, `input`. See the [standard library page](stdlib.md).
+`map`, `input`, `argv`, `argc`. See the [standard library page](stdlib.md).
 
 ## Errors
 
@@ -177,7 +219,8 @@ kyre: runtime error at line 4: list index 5 is out of range (length 3)
 ## What Kyre does not have yet
 
 - No classes and no objects.
-- No closures or lambdas. A function cannot be passed as a value.
+- A function value copies the values it reads. It cannot change a name in the
+  code around it.
 - No garbage collector. Memory is not given back during a run, so a program
   that builds millions of strings will grow.
 - Integer overflow wraps instead of raising an error.

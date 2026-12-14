@@ -24,8 +24,8 @@ p total([1, 2, 3])
 | promise | measured | how it was measured |
 |---|---|---|
 | code at least 30% shorter than Python | 32.6% shorter over four tasks | `python3 bench/run.py` |
-| as fast as Rust | level or faster on 2 of 4 tasks, 1.13x slower on the counting loop, 1.22x slower on word counting | `python3 bench/run.py` |
-| small and light | 1,812 line compiler, 1,367 line C runtime (with comments) | `wc -l kyre.py rt/kyrert.h` |
+| as fast as Rust | 1.57x faster on `fib`, level on the sieve, 1.13x and 1.16x slower on the loop and word counting | `python3 bench/run.py` |
+| small and light | 2,040 line compiler, 1,434 line C runtime (with comments) | `wc -l kyre.py rt/kyrert.h` |
 
 The shortest test program in this repo is 39% shorter than the Python version
 of the same work. The word frequency task is only 19% shorter, so the 30% rule

@@ -19,25 +19,29 @@ import shutil
 import sys
 import subprocess
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RT_DIR = os.path.join(HERE, "rt")
 LIB_DIR = os.path.join(HERE, "lib")
 CACHE_ROOT = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "kyre")
 
-def pick_cc():
-    """The C compiler to use. CC wins, then the faster default of the two."""
+def pick_cc(recursive=False):
+    """The C compiler to use. CC wins. Otherwise the order depends on what the
+    program does: recursion builds faster with gcc, everything else with clang.
+    Both orders come from timed runs, see docs/compare.md."""
     want = os.environ.get("CC")
     if want:
         return want
-    for name in CC_ORDER:
+    for name in (CC_ORDER_FN if recursive else CC_ORDER):
         if shutil.which(name):
             return name
     return "cc"
 
 
-# The sieve benchmark decided this order: see docs/compare.md.
-CC_ORDER = ["clang", "cc"]
+# clang wins the loops and the maps; gcc wins recursion (fib 1.4x, ackermann
+# 3.9x). Measured with python3 bench/run.py and the tables in docs/compare.md.
+CC_ORDER = ["clang", "cc", "gcc"]
+CC_ORDER_FN = ["gcc", "cc", "clang"]
 CC = pick_cc()
 # -O3 with the CPU tuning of the build machine, the same treatment Rust gets
 # below. -fwrapv keeps whole numbers wrapping instead of undefined on overflow.
@@ -69,9 +73,9 @@ class KyreError(Exception):
 
 KEYWORDS = {
     "f", "if", "elif", "else", "while", "for", "in", "return", "break",
-    "continue", "use", "and", "or", "not", "true", "false", "nil",
+    "continue", "use", "and", "or", "not", "true", "false", "nil", "fn",
 }
-OPS2 = ("**", "//", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "..", "->")
+OPS2 = ("**", "//", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "..", "->", "=>")
 OPS1 = "+-*/%<>=()[],:.{};"
 
 
@@ -277,6 +281,7 @@ class Parser:
         self.fname = fname
         # names the file defines, so "name value" at the start of a line
         # can be read as a call
+        self.after_block = False   # the last thing read ended with an indented block
         self.fns_seen = set()
         for j, tok in enumerate(toks):
             if tok[0] == "kw" and tok[1] == "f" and j + 1 < len(toks) and toks[j + 1][0] == "name":
@@ -395,7 +400,8 @@ class Parser:
                     args.append(self.expr())
                     while self.accept("op", ","):
                         args.append(self.expr())
-                self.endline()
+                if not self.after_block:
+                    self.endline()
                 return ("expr", ("call", tok[1], args, tok[2]), tok[2])
         return self.expr_stmt()
 
@@ -426,6 +432,31 @@ class Parser:
             ret = TYPE_WORDS[rt]
         body = self.suite()
         return ("func", name, params, body, line, ret)
+
+    def lambda_expr(self):
+        """fn (x) => x * 2      or      fn (x) and an indented body below."""
+        line = self.next()[2]
+        self.expect("op", "(")
+        params = []
+        if not self.at("op", ")"):
+            while True:
+                pn = self.expect("name")[1]
+                pt = None
+                if self.accept("op", ":"):
+                    tt = self.expect("name")[1]
+                    if tt not in TYPE_WORDS:
+                        raise KyreError("unknown type %r (use int, float, str, list, map or any)" % tt,
+                                        line, self.fname)
+                    pt = TYPE_WORDS[tt]
+                params.append((pn, pt))
+                if not self.accept("op", ","):
+                    break
+        self.expect("op", ")")
+        if self.accept("op", "=>"):
+            return ("lambda", params, [("expr", self.expr(), line)], line)
+        body = self.suite()
+        self.after_block = True
+        return ("lambda", params, body, line)
 
     def ifstmt(self):
         line = self.next()[2]
@@ -493,15 +524,18 @@ class Parser:
 
     def expr_stmt(self):
         line = self.peek()[2]
+        self.after_block = False
         e = self.expr()
         if self.at("op") and self.peek()[1] in ASSIGN_OPS:
             op = self.next()[1]
             if e[0] not in ("name", "index"):
                 raise KyreError("the left side of = must be a name or an item", line, self.fname)
             rhs = self.expr()
-            self.endline()
+            if not self.after_block:
+                self.endline()
             return ("assign", e, op, rhs, line)
-        self.endline()
+        if not self.after_block:
+            self.endline()
         return ("expr", e, line)
 
     # -- expressions
@@ -592,8 +626,6 @@ class Parser:
         while True:
             if self.at("op", "("):
                 line = e[-1]
-                if e[0] != "name":
-                    raise KyreError("only a named function can be called", line, self.fname)
                 self.next()
                 args = []
                 if not self.at("op", ")"):
@@ -602,7 +634,10 @@ class Parser:
                         if not self.accept("op", ","):
                             break
                 self.expect("op", ")")
-                e = ("call", e[1], args, line)
+                if e[0] == "name":
+                    e = ("call", e[1], args, line)
+                else:
+                    e = ("callv", e, args, line)
             elif self.at("op", "["):
                 line = e[-1]
                 self.next()
@@ -661,6 +696,8 @@ class Parser:
             if tok[1] == "not":
                 self.next()
                 return ("not", self.not_expr(), tok[2])
+            if tok[1] == "fn":
+                return self.lambda_expr()
         if tok[0] == "op":
             if tok[1] == "(":
                 self.next()
@@ -925,9 +962,18 @@ class Checker:
         if k == "not":
             self.a_expr(e[1], env, fn)
             return BOOL
+        if k == "lambda":
+            env2 = dict(env)
+            for pn, pt in e[1]:
+                env2[pn] = pt if pt else DYN
+            self.analyze(e[2], env2, fn)
+            return DYN
         if k == "call":
             name = e[1]
             argts = [self.a_expr(a, env, fn) for a in e[2]]
+            if name not in self.fns and name not in BUILTIN_RET and (name in env or name in self.gtypes):
+                # a name that holds a function value
+                return DYN
             if name in self.fns:
                 sig = self.psig[name]
                 for i, t in enumerate(argts):
@@ -944,6 +990,11 @@ class Checker:
                     return None
                 return BUILTIN_RET[name]
             raise KyreError("unknown function %r" % name, e[3], self.prog.main_file)
+        if k == "callv":
+            self.a_expr(e[1], env, fn)
+            for a in e[2]:
+                self.a_expr(a, env, fn)
+            return DYN
         if k == "index":
             self.a_expr(e[1], env, fn)
             self.a_expr(e[2], env, fn)
@@ -1004,6 +1055,38 @@ def str_pieces(e):
     return out if len(out) > 1 else None
 
 
+def walk_names(node, out):
+    """Every name a piece of code mentions. A function value inside it has its
+    own names, so the walk stops there."""
+    if isinstance(node, tuple):
+        if node and node[0] == "name":
+            out.add(node[1])
+            return
+        if node and node[0] == "lambda":
+            return
+        for x in node:
+            walk_names(x, out)
+    elif isinstance(node, list):
+        for x in node:
+            walk_names(x, out)
+
+
+def assigned_names(node, out):
+    """Every name a piece of code gives a new value to."""
+    if isinstance(node, tuple):
+        if node and node[0] == "assign" and node[1][0] == "name":
+            out.add(node[1][1])
+        if node and node[0] == "for":
+            out.add(node[1])
+        if node and node[0] == "lambda":
+            return
+        for x in node:
+            assigned_names(x, out)
+    elif isinstance(node, list):
+        for x in node:
+            assigned_names(x, out)
+
+
 def cstr(s):
     out = ['"']
     for ch in s:
@@ -1040,6 +1123,9 @@ class Gen:
         self.cur_types = {}
         self.cur_fn = None
         self.in_main = False
+        self.lams = []          # function values found while writing the code
+        self.lam_caps = {}      # name -> place in the values it took along
+        self.lam_ctype = {}
 
     # -- output
     def line(self, s=""):
@@ -1051,6 +1137,8 @@ class Gen:
 
     # -- names
     def vname(self, name, line):
+        if name in self.lam_caps:
+            return "self->env[%d]" % self.lam_caps[name]
         if self.in_main:
             if name in self.ck.gtypes:
                 return "g_" + name
@@ -1062,6 +1150,8 @@ class Gen:
         raise KyreError("unknown name %r" % name, line, self.prog.main_file)
 
     def vtype(self, name):
+        if name in self.lam_ctype:
+            return self.lam_ctype[name]
         if not self.in_main and name in self.cur_types:
             return self.cur_types[name]
         return self.ck.gtypes.get(name, DYN)
@@ -1350,6 +1440,8 @@ class Gen:
             return "kx_concat(%d, %s)" % (len(args), ", ".join(args)), DYN
         if k == "name":
             return self.vname(e[1], e[2]), self.vtype(e[1])
+        if k == "lambda":
+            return self.gen_lambda(e)
         if k == "bin":
             ca, ta = self.gen(e[2])
             cb, tb = self.gen(e[3])
@@ -1414,6 +1506,17 @@ class Gen:
             return "kx_map_of(%d, %s)" % (len(e[1]), ", ".join(args)), DYN
         if k == "call":
             return self.gen_call(e)
+        if k == "callv":
+            cf, tf = self.gen(e[1])
+            args = []
+            for a in e[2]:
+                c, t = self.gen(a)
+                args.append(self.as_dyn(c, t, e[3]))
+            fn = self.as_dyn(cf, tf, e[3])
+            if args:
+                return ("kx_call(%s, %d, (KVal[]){%s}, %d)" %
+                        (fn, len(args), ", ".join(args), e[3]), DYN)
+            return "kx_call(%s, 0, 0, %d)" % (fn, e[3]), DYN
         raise KyreError("cannot compile this value", e[-1] if isinstance(e[-1], int) else None,
                         self.prog.main_file)
 
@@ -1435,6 +1538,12 @@ class Gen:
             rt = self.ck.rsig.get(name) or DYN
             return "u_%s(%s)" % (name, ", ".join(call_args)), rt
         d = [self.as_dyn(args[i], types[i] or DYN, line) for i in range(len(args))]
+        if name in self.cur_types or name in self.ck.gtypes:
+            # a name that holds a function value
+            v = self.vname(name, line)
+            if d:
+                return ("kx_call(%s, %d, (KVal[]){%s}, %d)" % (v, len(d), ", ".join(d), line), DYN)
+            return "kx_call(%s, 0, 0, %d)" % (v, line), DYN
 
         def need(n):
             if len(args) != n:
@@ -1489,6 +1598,8 @@ class Gen:
             need(1)
             return "kx_trim(%s, %d)" % (d[0], line), DYN
         if name == "sort":
+            if len(args) == 2:
+                return "kx_sort_by(%s, %s, %d)" % (d[0], d[1], line), DYN
             need(1)
             return "kx_sort(%s, %d)" % (d[0], line), DYN
         if name == "reverse":
@@ -1562,7 +1673,77 @@ class Gen:
             self.gen_func(name, f)
             self.line("")
         self.gen_main()
+        # Function values found while writing all of the above. Their bodies go
+        # last, and their names are announced right under the include line.
+        saved = (self.out, self.ind, self.cur_types, self.cur_fn, self.in_main,
+                 self.lam_caps, self.lam_ctype)
+        self.out = []
+        i = 0
+        while i < len(self.lams):
+            self.gen_lambda_body(self.lams[i])
+            i += 1
+        lam_out = self.out
+        (self.out, self.ind, self.cur_types, self.cur_fn, self.in_main,
+         self.lam_caps, self.lam_ctype) = saved
+        if self.lams:
+            protos = ["static KVal %s(KFn *self, long long argc, KVal *argv);" % l[0]
+                      for l in self.lams]
+            self.out[2:2] = protos + [""]
+        self.out.extend(lam_out)
         return "\n".join(self.out) + "\n"
+
+    def gen_lambda(self, e):
+        """Make a function value. It keeps copies of the outside values it
+        reads, taken now, so a later change to those values cannot reach in."""
+        params, body, line = e[1], e[2], e[3]
+        pnames = set(p[0] for p in params)
+        used, made = set(), set()
+        walk_names(body, used)
+        assigned_names(body, made)
+        outer = set()
+        if not self.in_main:
+            outer |= set(self.cur_types)
+        outer |= set(self.lam_caps)
+        caps = [n for n in sorted(used)
+                if n in outer and n not in pnames and n not in made]
+        name = "u_lam%d" % (len(self.lams) + 1)
+        # what it takes along is kept as a plain value, whatever its type was
+        self.lams.append((name, params, body, [(n, DYN) for n in caps]))
+        if not caps:
+            return "kx_mkfn_n(%s, 0, 0)" % name, DYN
+        vals = ", ".join(self.as_dyn(self.vname(n, line), self.vtype(n), line) for n in caps)
+        return "kx_mkfn_n(%s, %d, (KVal[]){%s})" % (name, len(caps), vals), DYN
+
+    def gen_lambda_body(self, lam):
+        name, params, body, caps = lam
+        self.ind = 0
+        self.in_main = False
+        self.cur_fn = None
+        self.lam_caps = {n: i for i, (n, t) in enumerate(caps)}
+        self.lam_ctype = {n: t for n, t in caps}
+        pnames = [p[0] for p in params]
+        self.cur_types = {}
+        for pn, pt in params:
+            self.cur_types[pn] = pt if pt else DYN
+        made = set()
+        assigned_names(body, made)
+        for n in sorted(made):
+            if n not in self.cur_types and n not in self.lam_caps:
+                self.cur_types[n] = DYN
+        self.line("static KVal %s(KFn *self, long long argc, KVal *argv) {" % name)
+        self.ind += 1
+        self.line("(void)argc;")
+        self.line("(void)self;")
+        for i, (pn, pt) in enumerate(params):
+            self.line("KVal v_%s = argv[%d];" % (pn, i))
+        for n in self.cur_types:
+            if n not in pnames:
+                self.line("KVal v_%s = kx_nil();" % n)
+        self.gen_body_tail(body, DYN)
+        self.line("return kx_nil();")
+        self.ind -= 1
+        self.line("}")
+        self.line("")
 
     def func_ret_ann(self, f):
         return f[5] if len(f) > 5 else None
@@ -1684,8 +1865,50 @@ def find_module(name, base_dir):
     return None
 
 
-def compile_file(path):
-    """Read the file and every file it uses, then make the C code."""
+def walk_calls(node, out):
+    """Every named function a piece of code calls."""
+    if isinstance(node, tuple):
+        if node and node[0] == "call":
+            out.add(node[1])
+        if node and node[0] == "lambda":
+            return
+        for x in node:
+            walk_calls(x, out)
+    elif isinstance(node, list):
+        for x in node:
+            walk_calls(x, out)
+
+
+def has_recursion(ck):
+    """True when a function can reach itself by calling other functions."""
+    calls = {}
+    for name, f in ck.fns.items():
+        got = set()
+        walk_calls(f[3], got)
+        calls[name] = [n for n in got if n in ck.fns]
+    state = {}
+
+    def visit(name, path):
+        if name in path:
+            return True
+        if state.get(name):
+            return False
+        state[name] = 1
+        for nxt in calls.get(name, ()):
+            if visit(nxt, path | {name}):
+                return True
+        state[name] = 2
+        return False
+
+    for n in list(calls):
+        if visit(n, set()):
+            return True
+    return False
+
+
+def compile_program(path):
+    """Read the file and every file it uses, then make the C code. Also says
+    whether the program calls itself, which picks the C compiler."""
     loaded = {}
     loading = []
 
@@ -1711,14 +1934,19 @@ def compile_file(path):
 
     root = load(path)
     checker = Checker(root).run()
-    return Gen(root, checker).run()
+    return Gen(root, checker).run(), has_recursion(checker)
+
+
+def compile_file(path):
+    return compile_program(path)[0]
 
 
 def build(src_path, out_path=None):
-    csrc = compile_file(src_path)
+    csrc, recursive = compile_program(src_path)
+    cc = pick_cc(recursive)
     os.makedirs(CACHE_ROOT, exist_ok=True)
     key = hashlib.sha256(
-        (VERSION + CC + " ".join(CFLAGS) + csrc +
+        (VERSION + cc + " ".join(CFLAGS) + csrc +
          read_source(os.path.join(RT_DIR, "kyrert.h"))).encode("utf-8")
     ).hexdigest()[:16]
     work = os.path.join(CACHE_ROOT, key)
@@ -1727,7 +1955,7 @@ def build(src_path, out_path=None):
     with open(cpath, "w", encoding="utf-8") as fh:
         fh.write(csrc)
     binary = out_path or os.path.join(work, "prog")
-    cmd = [CC] + CFLAGS + ["-I", RT_DIR, cpath, "-o", binary, "-lm"]
+    cmd = [cc] + CFLAGS + ["-I", RT_DIR, cpath, "-o", binary, "-lm"]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0 and "-march=native" in cmd:
         # this machine's C compiler said no to native tuning; build plainly

@@ -4,13 +4,16 @@ A small, fast programming language built for code written by AI.
 
 By **Hudson Dukette**.
 
-Version 0.4.0. Docs: https://kyre-docs-pmeatg.freebuff.site
+Version 0.5.0. Docs: https://kyre-docs-pmeatg.freebuff.site
 
 Kyre aims at three things:
 
 1. Stay ultra-light and ultra-fast: as fast as Rust.
 2. Program text at least 30 % shorter than Python for the same job.
 3. Errors that name the file and the line, so a machine can fix its own code.
+
+The rule when two choices meet: **speed beats size.** If a change makes the
+program faster and bigger, take it.
 
 ## Install
 
@@ -35,8 +38,9 @@ python3 bench/run.py
 ```
 
 You need Python 3.8+ and a C compiler (`clang`, `gcc` or `cc`). Nothing else.
-Kyre uses `clang` when it is installed, because it builds the sieve 37 % faster
-than gcc; set `CC` to pick one yourself.
+When both clang and gcc are installed, `kyre` reads the program and picks one:
+recursion goes to gcc (1.55x faster on `fib`, 3.9x on `ackermann`), everything
+else to clang (1.58x faster on the sieve). `CC=clang` or `CC=gcc` overrides it.
 
 ## A first program
 
@@ -69,16 +73,16 @@ opt-level=3 -C target-cpu=native`.
 
 | task | Kyre | Python | Rust | Kyre vs Python | Kyre vs Rust |
 |---|---|---|---|---|---|
-| loop, 5M hash rounds | 18.1 ms | 273.1 ms | 16.1 ms | 15.1x faster | 1.13x slower |
-| fib(30) | 1.78 ms | 71.6 ms | 1.78 ms | 40.3x faster | level |
-| sieve to 1,000,000 | 92.6 ms | 3301 ms | 95.9 ms | 35.6x faster | 1.04x faster |
-| word count | 0.062 ms | 0.309 ms | 0.051 ms | 5.0x faster | 1.22x slower |
+| loop, 5M hash rounds | 18.7 ms | 378.5 ms | 16.5 ms | 20.3x faster | 1.13x slower |
+| fib(30) | 1.20 ms | 80.0 ms | 1.88 ms | 66.8x faster | 1.57x faster |
+| sieve to 1,000,000 | 99.5 ms | 3615 ms | 95.6 ms | 36.3x faster | 1.04x slower |
+| word count | 0.057 ms | 0.306 ms | 0.049 ms | 5.4x faster | 1.16x slower |
 
-Word counting was 4.80x slower than Rust before this round and is 1.22x slower
-now. The sieve was 1.80x slower and is slightly faster than Rust. `fib` got
-slower with clang (1.25 ms with gcc); `CC=cc kyre file.kyre` gives the old
-number back. Full tables, the gcc column and the commands are in
-[docs/compare.md](docs/compare.md).
+Kyre is faster than Python on all four tasks. `fib` went from 1.78 ms to
+1.20 ms this round because a program with recursion is now built with gcc. The
+counting loop is the one task still clearly behind Rust, and the reason is
+written down in [docs/compare.md](docs/compare.md) together with the two
+measurements that decided it.
 
 Source size for the same four tasks: Kyre 777 characters, Python 1153
 characters. That is **32.6 % shorter**.
@@ -95,32 +99,39 @@ Cold build time, `kyre build` against `rustc`, best of 5: Kyre 368.7 / 287.7 /
 | path | what it is |
 |---|---|
 | `kyre`, `duk` | the commands (`duk` is the old short name, same compiler) |
-| `kyre.py` | the whole compiler: 1,812 lines |
-| `rt/kyrert.h` | the C runtime every program uses: 1,367 lines |
+| `kyre.py` | the whole compiler: 2,040 lines |
+| `rt/kyrert.h` | the C runtime every program uses: 1,434 lines |
 | `lib/std.kyre` | the standard library, written in Kyre |
 | `docs/` | the manual: install, first program, syntax, library, comparison |
 | `bench/` | the same four tasks in Kyre, Python and Rust, and `run.py` |
-| `tests/` | 128 tests, run with `kyre test` |
+| `tests/` | 140 tests, run with `kyre test` |
 
-## New in 0.4.0
+## New in 0.5.0
 
-- A new map and string runtime: views instead of copies, keys that are not
-  copied, the hash kept in the slot, and short keys compared with one load.
-  Word counting went from 4.80x slower than Rust to 1.22x.
-- `for w in split(t)` walks the text and hands out views, with no list built.
-- clang is the default C backend when it is installed; it builds the sieve 37 %
-  faster than gcc.
-- `argv()` and `argc()`: a program can read the words given after its name.
+- **Function values.** `fn (x) => x * 2` is a value you can hold, pass and put
+  in a list, and `sort(l, fn (a, b) => a - b)` sorts with your own order.
 
+```kyre
+f make(n)
+  fn (x) => x + n
+
+add = make(10)
+p add(5)
 ```
-p "args:", argv()
-```
+
+- A function value keeps a copy of the values it reads, taken when it was made.
+  A million of them, each with one value along, took 62 ms.
+- `kyre` picks the C compiler per program: recursion goes to gcc, the rest to
+  clang. `fib` is 1.78 ms to 1.20 ms.
+- Small hot runtime functions are marked for inlining, which took the word
+  count from 0.062 ms to 0.057 ms.
 
 ## Roadmap
 
-1. Closures, so `sort` can take a compare function.
+1. Prove the left side of `%` is not negative, so the counting loop needs no
+   fixup and matches Rust.
 2. Memory is never freed today: add an arena or a collector.
-3. Faster `fib` under clang, by giving the compiler a cheaper integer path.
+3. An arena for function values, so making one is cheaper than two heap blocks.
 
 ## License
 

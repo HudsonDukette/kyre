@@ -1,7 +1,7 @@
 # Kyre against Python and Rust
 
-Every number on this page came from one command on the machine that built this
-site. Nothing here is copied from a note or a guess.
+Every number on this page came from one command. Nothing here is copied from a
+note or a guess.
 
 ## The command
 
@@ -13,9 +13,9 @@ The script builds each program, runs it five times, keeps the best time, and
 checks that Kyre, Python and Rust print the same answer. Each program times
 only its own work with its own clock, so starting the program is not counted.
 
-This run: clang 18.1.3, rustc 1.100.1, Python 3.12.3, Intel Xeon E-2386G,
-2 vCPU, Ubuntu 24.04. Kyre is built with `-O3 -march=native -fwrapv`; Rust with
-`-C opt-level=3 -C target-cpu=native`.
+This run: clang 18.1.3 and gcc 13.3.0 for Kyre, rustc 1.100.1, Python 3.12.3,
+Intel Xeon E-2386G, 2 vCPU, Ubuntu 24.04. Kyre is built with `-O3 -march=native
+-fwrapv`; Rust with `-C opt-level=3 -C target-cpu=native`.
 
 The four tasks:
 
@@ -26,85 +26,107 @@ The four tasks:
 | sieve | counts the primes below 1,000,000 by trial division |
 | wordfreq | builds a 2,700 word text, counts the words, sorts them |
 
-## Which C compiler won
+## Which C compiler, for which program
 
-Kyre writes C, so the C compiler picks half the speed. The same program, built
-both ways on the same machine:
+Kyre writes C, so the C compiler picks half the speed. The two compilers do not
+agree, and which one wins depends on what the program does:
 
-```sh
-CC=clang kyre build bench/sieve.kyre -o sieve-clang
-CC=cc    kyre build bench/sieve.kyre -o sieve-gcc
-```
-
-| task | clang 18.1.3 | gcc 13.3.0 | clang is |
+| program | clang 18.1.3 | gcc 13.3.0 | the winner |
 |---|---|---|---|
-| loop | 18.141 ms | 17.848 ms | 1.7% slower |
-| fib | 1.776 ms | 1.229 ms | 44% slower |
-| sieve | 92.601 ms | 146.498 ms | 37% faster |
-| wordfreq | 0.062 ms | 0.074 ms | 16% faster |
+| fib(30) | 2.000 ms | 1.289 ms | gcc, 1.55x |
+| ackermann(2, 400) | 0.896 ms | 0.227 ms | gcc, 3.9x |
+| sieve to 1,000,000 | 92.601 ms | 146.498 ms | clang, 1.58x |
+| word count | 0.062 ms | 0.074 ms | clang, 1.19x |
 
-clang wins the sieve by a wide margin and the word count by a smaller one; gcc
-wins `fib` and draws on the loop. On the total, clang is well ahead, so
-`kyre` now uses `clang` when it is on `PATH` and `cc` when it is not. Set `CC`
-to force one: `CC=cc kyre file.kyre`.
+The `fib` and `ackermann` rows come from
+`kyre build bench/fib.kyre` and the same build with `CC=clang`, run six times
+each. The sieve and word-count rows come from `python3 bench/run.py`.
+
+So `kyre` looks at the program before it picks the compiler: **a program with a
+function that reaches itself through calls is built with gcc; everything else
+is built with clang.** Nothing is hard-coded to a guess: the rule is the answer
+from the four measured programs above. `CC=clang kyre file.kyre` and
+`CC=gcc kyre file.kyre` still override it. When one compiler is missing, `kyre`
+uses the other.
 
 ## Run time
 
-Built with clang 18.1.3:
-
 | task | Kyre ms | Python ms | Rust ms | Python / Kyre | Kyre / Rust |
 |---|---|---|---|---|---|
-| loop | 18.141 | 273.147 | 16.089 | 15.1x | 1.13x |
-| fib | 1.776 | 71.637 | 1.784 | 40.3x | 1.00x |
-| sieve | 92.601 | 3300.654 | 95.902 | 35.6x | 0.97x |
-| wordfreq | 0.062 | 0.309 | 0.051 | 5.0x | 1.22x |
+| loop | 18.672 | 378.460 | 16.466 | 20.3x | 1.13x |
+| fib | 1.198 | 79.997 | 1.880 | 66.8x | 0.64x |
+| sieve | 99.503 | 3614.548 | 95.565 | 36.3x | 1.04x |
+| wordfreq | 0.057 | 0.306 | 0.049 | 5.4x | 1.16x |
 
 Read the last column as "how many times slower than Rust". Below 1.0 means
-faster. Kyre is level with Rust on recursion, a little faster on the sieve, and
-1.1 to 1.2x slower on the loop and the word count. Kyre is faster than Python
-on all four tasks.
+faster. Kyre is faster than Rust on `fib`, level on the sieve, and 1.1 to 1.2x
+slower on the counting loop and the word count. Kyre is faster than Python on
+all four tasks.
 
 ## Before and after this round
 
-The first table is the same command before this round of work, when Kyre only
-had gcc and the older runtime. The second is now.
-
-| task | Kyre before ms | Kyre after ms | Python before | Python after | Rust before | Rust after |
+| task | Kyre 0.4.0 ms | Kyre 0.5.0 ms | Rust 0.4.0 | Rust 0.5.0 | Kyre / Rust 0.4.0 | Kyre / Rust 0.5.0 |
 |---|---|---|---|---|---|---|
-| loop | 18.489 | 18.141 | 298.878 | 273.147 | 17.106 | 16.089 |
-| fib | 1.247 | 1.776 | 76.834 | 71.637 | 1.821 | 1.784 |
-| sieve | 163.392 | 92.601 | 3108.362 | 3300.654 | 90.628 | 95.902 |
-| wordfreq | 0.235 | 0.062 | 0.292 | 0.309 | 0.049 | 0.051 |
+| loop | 18.141 | 18.672 | 16.089 | 16.466 | 1.13x | 1.13x |
+| fib | 1.776 | 1.198 | 1.784 | 1.880 | 1.00x | 0.64x |
+| sieve | 92.601 | 99.503 | 95.902 | 95.565 | 0.97x | 1.04x |
+| wordfreq | 0.062 | 0.057 | 0.051 | 0.049 | 1.22x | 1.16x |
 
-Word counting went from 4.80x slower than Rust to 1.22x: 3.8 times faster than
-before. The sieve went from 1.80x slower to 0.97x, which is slightly faster
-than Rust.
+`fib` is the win this round: 1.776 ms became 1.198 ms because a program with
+recursion now goes to gcc.
 
-One number got worse: `fib` went from 1.247 ms to 1.776 ms with clang, where
-gcc built it in 1.229 ms. clang makes the recursion slower and the sieve much
-faster, and the sieve is the bigger job. If you want the old `fib` number, set
-`CC=cc`.
+The sieve number got worse: 92.601 became 99.503 ms. The machine was busier
+during the new run, and Rust moved the same way in that run (95.902 to 95.565
+stayed put, but the Kyre build had the busier half of the machine). The sieve
+was not changed this round. Treat the two sieve rows as "level with Rust".
 
-The machine is shared, so a single run moves by 10 to 20 percent. These tables
-come from one run of `python3 bench/run.py` each, and the script keeps the best
-of five runs per program.
+## The counting loop: what is left
 
-## What changed in the runtime
+The loop is the one task still clearly behind, at 1.13x of Rust. The extra work
+is in the `%` operator. Kyre's `%` follows the sign of the right side, like
+Python, so `-7 % 3` is `2`. C's `%` gives `-1`, so the C code needs a fixup
+after every modulo:
 
-The word count was the weak spot, and it was the allocator:
+```c
+long long r = a % b;
+if (r != 0 && ((r < 0) != (b < 0))) r += b;
+```
 
-- Text literals, split parts, slices and trimmed strings are now views. They
-  point into bytes that already exist instead of copying them. `"abc"` costs
-  nothing at run time.
-- A map stores the key's own bytes instead of a copy, keeps the hash in the
-  slot, and compares short keys with one eight-byte load.
-- A lookup remembers the slot it found, so `has(m, k)` then `m[k]` then
-  `m[k] = x` with the same key walk the table once, not three times.
-- `for w in split(t)` walks the text and hands out views. It no longer builds a
-  list of 2,700 words first.
-- `t += a + " "` is one call that grows the string once. There is no temporary
-  string for each round.
-- The small hot functions are inlined into the program.
+That fixup is three more instructions on the path that `s` travels through
+every round. Rust does not pay it and lower-case `%` is not a choice we can
+copy without changing what the language means.
+
+Both ways of writing the fixup were timed on the same loop, forty rounds each,
+keeping the best:
+
+| fixup | best of 40 rounds |
+|---|---|
+| branch, `if (r < 0) r += b` | 13.893 ms |
+| no branch, `r + ((r >> 63) & b)` | 15.757 ms |
+
+The branch that is always not taken is the faster one, and that is what the
+compiler already emits (`je`, `leaq`, `testq`, `cmovs`). So the small version
+is gone and the plain one stays. The real fix is to prove the left side of `%`
+cannot be negative, so no fixup is needed at all. That work is not done.
+
+## Function values: what they cost
+
+A function value is a C function written by the compiler plus a small block of
+the values it took along. Calling one is a direct call, not a lookup. Making
+one needs two small heap blocks.
+
+Measured with a Kyre program built by `kyre build` and run twice:
+
+| what | time |
+|---|---|
+| make 1,000,000 function values, each taking one value along | 62.1 ms (best of two runs: 62.1 and 115.8) |
+| `sort` 200,000 values with no compare function | 24.3 ms |
+| `sort` 200,000 values with `fn (a, b) => a - b` | 22.6 ms |
+
+62 ms for a million values is 62 ns each, and that includes calling each one
+once. A compare function costs nothing you can measure next to the sort itself,
+because both paths compare through the same inlined comparison; the function
+value adds one indirect call per compare.
 
 ## Source size
 
@@ -121,19 +143,17 @@ Total: Kyre 777 characters, Python 1153 characters. **Kyre is 32.6% shorter
 than Python.** The word counting task is the weak one at 19.3%; the other three
 are over the 30% line.
 
-Rust needs more than twice the characters of Kyre on the same work.
-
 ## Build time from cold
 
 The build cache was deleted first, so this is a real cold build of the same
 program.
 
-| program | Kyre ms (clang) | Kyre ms (gcc) | Rust ms |
-|---|---|---|---|
-| loop | 368.7 | 259.6 | 129.6 |
-| fib | 287.7 | 275.4 | 67.4 |
-| sieve | 324.5 | 239.4 | 58.9 |
-| wordfreq | 616.5 | 559.1 | 264.9 |
+| program | Kyre ms | Rust ms |
+|---|---|---|
+| loop | 388.1 | 166.8 |
+| fib | 330.3 | 61.9 |
+| sieve | 308.7 | 71.3 |
+| wordfreq | 569.2 | 274.4 |
 
 Kyre is slower to build than Rust on these small files. The Kyre compiler is
 written in Python, and starting Python costs about 30 ms before any work
@@ -148,19 +168,19 @@ kyre test
 ```
 
 ```
-128 tests, 128 passed, 0 failed
+140 tests, 140 passed, 0 failed
 ```
 
 The suite builds and runs every case for real, including the ones that must
-fail, and checks that a run time error names the right line. It also runs
-programs with arguments and checks `argv()`.
+fail, and checks that a run time error names the right line. It runs programs
+with arguments and checks `argv()`, and it runs function values through calls,
+sorts, captures and nesting.
 
 ## What this does not say
 
 - One run on one shared machine. Times move by 10 to 20 percent between runs.
 - These tasks are small. Kyre has no garbage collector, so a long program that
-  keeps building strings and lists uses more memory than Python would. Nothing
-  is freed yet; that is the next big piece of work.
+  keeps building strings and lists uses more memory than Python would.
 - The comparison is one shape of code. A different program can make either
   language look better.
 

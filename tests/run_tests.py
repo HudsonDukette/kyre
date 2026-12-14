@@ -103,6 +103,21 @@ CASES = [
     ("map_loop", 'm = {"b": 2, "a": 1}\nfor k in m\n  p k, m[k]\n', "a 1\nb 2\n"),
     ("map_count", 'w = split("a b a")\nc = {}\nfor x in w\n  if has(c, x)\n    c[x] += 1\n  else\n    c[x] = 1\np c\n', "{a: 2, b: 1}\n"),
 
+    # -- function values
+    ("lambda_call", "sq = fn (x) => x * x\np sq(7)\n", "49\n"),
+    ("lambda_zero_args", 'g = fn () => "hi"\np g()\n', "hi\n"),
+    ("lambda_block", "g = fn (x)\n  y = x * 2\n  y + 1\np g(4)\n", "9\n"),
+    ("lambda_capture", "f make(n)\n  fn (x) => x + n\nadd = make(10)\np add(5)\n", "15\n"),
+    ("lambda_by_value", "f make(n)\n  fn (x) => x + n\nadd = make(1)\np add(1)\n", "2\n"),
+    ("lambda_two_levels", "f outer(n)\n  k = n * 2\n  fn (x) => x + k\np outer(3)(4)\n", "10\n"),
+    ("lambda_as_arg", "f apply(h, v)\n  h(v)\np apply(fn (x) => x + 1, 41)\n", "42\n"),
+    ("lambda_sort", "l = [3, 1, 2]\nsort(l, fn (a, b) => a - b)\np l\n", "[1, 2, 3]\n"),
+    ("lambda_sort_desc", "l = [1, 3, 2]\nsort(l, fn (a, b) => b - a)\np l\n", "[3, 2, 1]\n"),
+    ("lambda_sort_words", 'w = ["bb", "a", "ccc"]\nsort(w, fn (a, b) => len(a) - len(b))\np w\n',
+     '["a", "bb", "ccc"]\n'),
+    ("lambda_type", 'sq = fn (x) => x\np type(sq), sq\n', "fn <fn>\n"),
+    ("lambda_in_list", "l = [fn (x) => x + 1, fn (x) => x * 2]\np l[0](5), l[1](5)\n", "6 10\n"),
+
     # -- control flow
     ("if_elif_else", 'f g(n)\n  if n < 0\n    "neg"\n  elif n == 0\n    "zero"\n  else\n    "pos"\np g(-1), g(0), g(5)\n', "neg zero pos\n"),
     ("inline_if", "f big(n)\n  if n > 10 return \"big\"\n  \"small\"\np big(20), big(2)\n", "big small\n"),

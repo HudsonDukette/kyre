@@ -23,6 +23,7 @@
 typedef struct KVal KVal;
 typedef struct KList KList;
 typedef struct KMap KMap;
+typedef struct KFn KFn;
 
 typedef struct {
   char *p;
@@ -35,7 +36,7 @@ struct KList {
   long long n, cap;
 };
 
-enum { T_NIL = 0, T_INT, T_FLT, T_BOOL, T_STR, T_LIST, T_MAP };
+enum { T_NIL = 0, T_INT, T_FLT, T_BOOL, T_STR, T_LIST, T_MAP, T_FN };
 
 struct KVal {
   int t;
@@ -45,7 +46,17 @@ struct KVal {
     KStr s;
     KList *l;
     KMap *m;
+    KFn *f;
   } u;
+};
+
+/* A function value: a plain C function pointer plus the values it took from
+ * the code around it when it was made. Calling one is a direct call, not a
+ * lookup, and the pointed to code is written by the compiler. */
+struct KFn {
+  KVal (*call)(KFn *self, long long argc, KVal *argv);
+  long long n;
+  KVal *env;
 };
 
 typedef struct {
@@ -299,6 +310,14 @@ static KStr kx_str_of_val(KVal v) {
     return s;
   case T_STR:
     return v.u.s;
+  case T_FN: {
+    char *p = (char *)kx_alloc(5);
+    memcpy(p, "<fn>", 4);
+    p[4] = 0;
+    s.p = p;
+    s.n = 4;
+    return s;
+  }
   default:
     kx_die(0, "cannot turn a list or map into a string");
     s.p = 0;
@@ -602,6 +621,7 @@ KX_HOT int kx_rank(KVal v) {
   case T_STR: return 2;
   case T_LIST: return 3;
   case T_MAP: return 4;
+  case T_FN: return 5;
   }
   return 4;
 }
@@ -646,6 +666,7 @@ KX_HOT long long kx_truth(KVal v) {
   case T_STR: return v.u.s.n != 0;
   case T_LIST: return v.u.l->n != 0;
   case T_MAP: return v.u.m->n != 0;
+  case T_FN: return 1;
   }
   return 0;
 }
@@ -769,6 +790,7 @@ KX_HOT KVal kx_len(KVal v) {
   case T_STR: return kx_int(v.u.s.n);
   case T_LIST: return kx_int(v.u.l->n);
   case T_MAP: return kx_int(v.u.m->n);
+  case T_FN: return kx_int(0);
   }
   return kx_int(0);
 }
@@ -950,6 +972,49 @@ static KVal kx_pop(KVal lst, long long line) {
   if (lst.t != T_LIST) kx_die(line, "pop needs a list");
   if (lst.u.l->n == 0) kx_die(line, "pop from an empty list");
   return lst.u.l->a[--lst.u.l->n];
+}
+
+/* ---------- functions as values ---------- */
+
+KX_HOT KVal kx_mkfn_n(KVal (*call)(KFn *, long long, KVal *), long long n, const KVal *env) {
+  KFn *f = (KFn *)kx_alloc(sizeof(KFn));
+  f->call = call;
+  f->n = n;
+  f->env = 0;
+  KVal v;
+  v.t = T_FN;
+  if (n > 0) {
+    f->env = (KVal *)kx_alloc(sizeof(KVal) * (size_t)n);
+    memcpy(f->env, env, sizeof(KVal) * (size_t)n);
+  }
+  v.u.f = f;
+  return v;
+}
+
+KX_HOT KVal kx_call(KVal fn, long long n, KVal *args, long long line) {
+  if (fn.t != T_FN) kx_die(line, "this value is not a function");
+  return fn.u.f->call(fn.u.f, n, args);
+}
+
+static KFn *kx_sortcmp = 0;
+
+static int kx_cmp_by(const void *pa, const void *pb) {
+  KVal a[2];
+  a[0] = *(const KVal *)pa;
+  a[1] = *(const KVal *)pb;
+  KVal r = kx_sortcmp->call(kx_sortcmp, 2, a);
+  return (int)kx_as_int(r, 0);
+}
+
+/* sort(list, fn (a, b) => ...) -- the function says which value comes first. */
+static KVal kx_sort_by(KVal lst, KVal cmp, long long line) {
+  if (lst.t != T_LIST) kx_die(line, "sort needs a list");
+  if (cmp.t != T_FN) kx_die(line, "the second value of sort must be a function");
+  KFn *save = kx_sortcmp;
+  kx_sortcmp = cmp.u.f;
+  qsort(lst.u.l->a, (size_t)lst.u.l->n, sizeof(KVal), kx_cmp_by);
+  kx_sortcmp = save;
+  return lst;
 }
 
 static KVal kx_sort(KVal lst, long long line) {
@@ -1217,19 +1282,19 @@ static double kx_fdiv_i(long long a, long long b, long long line) {
   return (double)a / (double)b;
 }
 
-static double kx_fdiv_d(double a, double b, long long line) {
+KX_HOT double kx_fdiv_d(double a, double b, long long line) {
   if (b == 0.0) kx_die(line, "division by zero");
   return a / b;
 }
 
-static long long kx_idiv_i(long long a, long long b, long long line) {
+KX_HOT long long kx_idiv_i(long long a, long long b, long long line) {
   if (b == 0) kx_die(line, "division by zero");
   long long q = a / b;
   if ((a % b) != 0 && ((a < 0) != (b < 0))) q--;
   return q;
 }
 
-static long long kx_imod_i(long long a, long long b, long long line) {
+KX_HOT long long kx_imod_i(long long a, long long b, long long line) {
   if (b == 0) kx_die(line, "modulo by zero");
   long long r = a % b;
   if (r != 0 && ((r < 0) != (b < 0))) r += b;
@@ -1252,6 +1317,7 @@ KX_HOT long long kx_len_i(KVal v, long long line) {
   case T_STR: return v.u.s.n;
   case T_LIST: return v.u.l->n;
   case T_MAP: return v.u.m->n;
+  case T_FN: return 0;
   }
   kx_die(line, "len needs a string, a list or a map");
   return 0;
@@ -1266,12 +1332,12 @@ static double kx_sqrt_f(KVal v, long long line) {
   return sqrt(kx_as_dbl(v));
 }
 
-static long long kx_floor_i(KVal v, long long line) {
+KX_HOT long long kx_floor_i(KVal v, long long line) {
   if (!kx_num(v)) kx_die(line, "floor needs a number");
   return (long long)floor(kx_as_dbl(v));
 }
 
-static long long kx_ceil_i(KVal v, long long line) {
+KX_HOT long long kx_ceil_i(KVal v, long long line) {
   if (!kx_num(v)) kx_die(line, "ceil needs a number");
   return (long long)ceil(kx_as_dbl(v));
 }
@@ -1287,6 +1353,7 @@ static KVal kx_type(KVal v) {
   case T_STR: return kx_str("string");
   case T_LIST: return kx_str("list");
   case T_MAP: return kx_str("map");
+  case T_FN: return kx_str("fn");
   }
   return kx_str("?");
 }
