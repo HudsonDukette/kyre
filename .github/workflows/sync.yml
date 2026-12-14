@@ -1,4 +1,5 @@
 name: sync
+# run 2: the site now holds the 1.0.0 zip
 on:
   push:
     branches: [main]
