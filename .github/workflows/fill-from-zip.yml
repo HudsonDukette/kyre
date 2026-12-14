@@ -1,0 +1,29 @@
+name: fill-from-zip
+
+# One-time job: unpack the published Kyre zip into the repo, then remove this file.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  fill:
+    if: ${{ !contains(github.event.head_commit.message, 'Add Kyre 0.3.0') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack the published zip
+        run: |
+          curl -fsSL https://kyre-docs-pmeatg.freebuff.site/kyre.zip -o "$RUNNER_TEMP/kyre.zip"
+          unzip -o -q "$RUNNER_TEMP/kyre.zip" -d .
+          chmod 755 kyre duk install.sh
+      - name: Commit and push
+        run: |
+          git config user.name "Hudson Dukette"
+          git config user.email "hudsoduk@gmail.com"
+          git add -A
+          if git diff --cached --quiet; then echo "nothing to commit"; exit 0; fi
+          git commit -m "Add Kyre 0.3.0: compiler, runtime, stdlib, tests, benchmarks and docs [skip ci]"
+          git push
