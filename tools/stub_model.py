@@ -17,9 +17,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(n)
         try:
-            asked = json.loads(body)["prompt"]
+            got = json.loads(body)
+            asked = got["prompt"]
         except Exception:  # noqa: BLE001
-            asked = "?"
+            try:
+                asked = got["messages"][-1]["content"]
+            except Exception:  # noqa: BLE001
+                asked = "?"
         if self.path.startswith("/v1/chat"):
             out = {"choices": [{"message": {"role": "assistant",
                                             "content": "stub reply to: " + asked}}]}

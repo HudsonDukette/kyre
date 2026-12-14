@@ -26,7 +26,7 @@ p total([1, 2, 3])
 | code at least 30% shorter than Python | 32.6% shorter over four tasks | `python3 bench/run.py` |
 | as fast as Rust | 1.51x faster on `fib`, level on the counting loop and word counting, 1.08x slower on the sieve | `python3 bench/run.py` |
 | small and light | 2,565 line compiler, 1,928 line C runtime (with comments) | `wc -l kyre.py rt/kyrert.h` |
-| 238 tests | all pass, on a fresh clone too | `kyre test` |
+| 251 tests | all pass, on a fresh clone too | `kyre test` |
 | short | 32.7 % fewer characters and 26.5 % fewer lines than Python on the four benchmark programs | see [Code length](compare.md#code-length) |
 
 The shortest test program in this repo is 39% shorter than the Python version

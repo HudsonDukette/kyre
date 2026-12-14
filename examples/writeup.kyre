@@ -1,0 +1,56 @@
+# writeup.kyre: ask a model one question, then save the answer to a file.
+#
+#   export OPENAI_API_KEY=sk-...
+#   kyre build examples/writeup.kyre -o writeup
+#   ./writeup "why is the sky blue?"
+#
+# The key is read from the environment, so it never sits in the source.
+#
+#   KYRE_API_URL   the endpoint, default https://api.openai.com/v1/chat/completions
+#   KYRE_MODEL     the model name, default gpt-4o-mini
+#   KYRE_OUT_DIR   the folder for the answer, default .
+#
+# The server must speak the OpenAI chat shape. llama.cpp can too:
+#   llama-server -m model.gguf --port 8080
+#   KYRE_API_URL=http://127.0.0.1:8080/v1/chat/completions ./writeup "hello"
+
+use std
+
+a = argv()
+prompt = "Write one short paragraph about why a small language is good for AI."
+if len(a) >= 1 prompt = a[0]
+
+key = env("OPENAI_API_KEY")
+url = env("KYRE_API_URL", "https://api.openai.com/v1/chat/completions")
+model = env("KYRE_MODEL", "gpt-4o-mini")
+outdir = env("KYRE_OUT_DIR", ".")
+
+if key == nil
+  p "no OPENAI_API_KEY in the environment"
+  p "set it first: export OPENAI_API_KEY=sk-..."
+else
+  body = json_emit({"model": model,
+                    "messages": [{"role": "user", "content": prompt}]})
+  r = request("POST", url, body, {"Authorization": "Bearer " + key}, 120000)
+  if is_err(r)
+    p "the request failed:", errmsg(r)
+  elif r["status"] != 200
+    p "the server said", r["status"]
+    p r["body"]
+  else
+    d = json_parse(r["body"])
+    if is_err(d)
+      p "the reply is not JSON:", r["body"]
+    else
+      text = answer(d)
+      if text == ""
+        p "no text in the reply:", r["body"]
+      else
+        stamp = int(now())
+        path = outdir + "/answer-" + stamp + ".md"
+        saved = write(path, "# " + prompt + "\n\n" + text + "\n")
+        if is_err(saved)
+          p "could not save:", errmsg(saved)
+        else
+          p "saved", path, len(text), "chars"
+          p text

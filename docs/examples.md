@@ -267,3 +267,40 @@ no text in the reply: {"args":{},"data":{"n_predict":128,"prompt":"hi",...
 
 The body came back, so the request worked. The server is not a model, so it has
 no `content` field to print.
+
+
+## A whole job: ask, then save
+
+`examples/writeup.kyre` does the whole job in one program. It reads a key from
+the environment, asks an OpenAI-shaped endpoint one question, reads the answer,
+and writes it to a file with a timestamp in the name.
+
+```
+export OPENAI_API_KEY=sk-...
+kyre build examples/writeup.kyre -o writeup
+./writeup "why is the sky blue?"
+```
+
+Three names change what it does: `KYRE_API_URL` (default
+`https://api.openai.com/v1/chat/completions`), `KYRE_MODEL` (default
+`gpt-4o-mini`) and `KYRE_OUT_DIR` (default `.`).
+
+No key was on the machine that built this page. The program was run against
+`tools/stub_model.py` with a made-up key, which shows the whole path: request,
+answer, file.
+
+```
+$ OPENAI_API_KEY=test-key-123 \
+  KYRE_API_URL=http://127.0.0.1:8041/v1/chat/completions \
+  KYRE_OUT_DIR=/tmp/out13 ./writeup "why is the sky blue?"
+saved /tmp/out13/answer-1797236668.md 35 chars
+stub reply to: why is the sky blue?
+
+$ cat /tmp/out13/answer-1797236668.md
+# why is the sky blue?
+
+stub reply to: why is the sky blue?
+```
+
+The answer line says `stub reply to:`, so it came from the stub, not from a
+model. With no key the program says so and writes no file.

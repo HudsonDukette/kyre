@@ -114,6 +114,13 @@ export KYRE_PATH="$HOME/kyre-lib"
 
 | call | what it does |
 |---|---|
+| `write(path, text)` | save text to a file, replacing it; `nil` or an error value |
+| `append(path, text)` | add text to the end of a file; `nil` or an error value |
+| `env(name)` | the value of an environment name, or `nil` |
+| `env(name, default)` | the value, or the default when the name is unset |
+| `gunzip(bytes)` | what a gzip body holds; plain bytes come back as they are |
+| `now()` | seconds since 1970, as a float |
+| `request(method, url, body, headers, ms)` | any method, with a map of headers of your own |
 | `http_get(url, ms)` | GET a URL, `http://` or `https://`, wait at most `ms` milliseconds |
 | `http_send(method, url, body, ms)` | any method, with a body |
 | `http_post(host, port, path, body, ms)` | POST to a plain-TCP host and path |
@@ -165,3 +172,35 @@ certificate, which is useful for a server of your own.
 
 Redirects are followed up to 5 hops. A reply may be chunked. A second request to
 the same host and port reuses the open socket. There is no gzip and no proxy.
+
+
+### Files
+
+`write(path, text)` makes the file or replaces what is in it. `append(path,
+text)` adds to the end. Both give back `nil` when they worked, and an error value
+that `errmsg` explains when they did not. `read(path)` reads the bytes back.
+
+```kyre
+p write("out.txt", "one\n")     # nil
+p append("out.txt", "two\n")    # nil
+p read("out.txt")                # one
+```
+
+`write` with one value still prints with no line end, which is what it did
+before. With two values it is a file write.
+
+### The environment
+
+`env("NAME")` gives the text, or `nil` when the name is not set. `env("NAME",
+"fallback")` gives the fallback instead. This keeps a key out of the source:
+
+```kyre
+key = env("OPENAI_API_KEY")
+if key == nil p "no key in the environment"
+```
+
+### gzip
+
+The HTTP client sends `Accept-Encoding: gzip` and decodes a reply that comes back
+gzipped, so `r["body"]` is always plain text. `gunzip(bytes)` does the same by
+hand. A value that is not gzip comes back as it is.

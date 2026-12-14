@@ -20,7 +20,7 @@ import shutil
 import sys
 import subprocess
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RT_DIR = os.path.join(HERE, "rt")
 LIB_DIR = os.path.join(HERE, "lib")
@@ -293,6 +293,7 @@ BUILTIN_NAMES = {
     "reverse", "push", "pop", "keys", "vals", "has", "del", "sum",
     "min", "max", "abs", "sqrt", "floor", "ceil",     "list", "map", "input",
     "argv", "args", "argc", "filter", "err", "is_err", "errmsg", "read", "json_parse", "json_emit", "http_post", "http_get", "http_send",
+    "append", "env", "gunzip", "now", "request",
 }
 
 
@@ -882,7 +883,7 @@ BUILTIN_RET = {
     "list": DYN, "map": DYN, "input": DYN, "in": INT, "filter": DYN,
     "argv": DYN, "args": DYN, "argc": INT,
     "err": DYN, "is_err": BOOL, "errmsg": DYN, "read": DYN,
-    "json_parse": DYN, "json_emit": DYN, "http_post": DYN, "http_get": DYN, "http_send": DYN,
+    "json_parse": DYN, "json_emit": DYN, "http_post": DYN, "http_get": DYN, "http_send": DYN, "append": DYN, "env": DYN, "gunzip": DYN, "now": FLT, "request": DYN,
 }
 
 
@@ -2120,6 +2121,10 @@ class Gen:
             if not args:
                 return "(kx_ln(), kx_nil())", DYN
             return "(kx_println(%d, %s), kx_nil())" % (len(d), ", ".join(d)), DYN
+        if name == "write" and len(d) == 2:
+            # two values: a path and the text to save there. One value stays
+            # "print it with no line end", which is what write always did.
+            return "kx_write_file(%s, %s, 0, %d)" % (d[0], d[1], line), DYN
         if name == "write":
             return "(kx_write(%d, %s), kx_nil())" % (len(d), ", ".join(d)), DYN
         if name == "len":
@@ -2162,6 +2167,27 @@ class Gen:
             if len(d) == 4:
                 return "kx_http_post(%s, %s, %s, %s, kx_int(5000), %d)" % (d[0], d[1], d[2], d[3], line), DYN
             return "kx_http_post(%s, %s, %s, %s, %s, %d)" % (d[0], d[1], d[2], d[3], d[4], line), DYN
+        if name == "append":
+            need(2)
+            return "kx_write_file(%s, %s, 1, %d)" % (d[0], d[1], line), DYN
+        if name == "env":
+            if len(d) == 1:
+                return "kx_env(%s, kx_nil(), 0)" % d[0], DYN
+            need(2)
+            return "kx_env(%s, %s, 1)" % (d[0], d[1]), DYN
+        if name == "gunzip":
+            need(1)
+            return "kx_gunzip(%s, %d)" % (d[0], line), DYN
+        if name == "now":
+            need(0)
+            return "kx_now_secs()", FLT
+        if name == "request":
+            if len(d) not in (4, 5):
+                raise CompileError(line, "request takes a method, a URL, a body, a map of headers, and a wait if you want one")
+            self.tls = True
+            if len(d) == 4:
+                return "kx_http_request(%s, %s, %s, %s, kx_nil(), %d)" % (d[0], d[1], d[2], d[3], line), DYN
+            return "kx_http_request(%s, %s, %s, %s, %s, %d)" % (d[0], d[1], d[2], d[3], d[4], line), DYN
         if name == "http_get":
             if len(d) not in (1, 2):
                 raise CompileError(line, "http_get takes a URL, and a wait in milliseconds if you want one")

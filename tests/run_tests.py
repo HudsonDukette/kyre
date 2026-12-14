@@ -478,6 +478,20 @@ class NetHandler(http.server.BaseHTTPRequestHandler):
             loc = "/json" if left <= 1 else "/redir/%d" % (left - 1)
             self._send(302, "", {"Location": loc})
             return
+        if path == "/gzip":
+            import gzip as _gzip
+            raw = _gzip.compress(b'{"who": "gzip", "n": 5}')
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("X-Conn", str(self.conn))
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
+            except OSError:
+                pass
+            return
         if path == "/chunked":
             body = '{"who": "chunked", "n": 3}'
             self.send_response(200)
@@ -582,6 +596,52 @@ def run_env(src, name, tmpdir, env=None):
                 e.pop(k, None)
             else:
                 e[k] = v
+    return subprocess.run([binary], capture_output=True, text=True, timeout=60, env=e)
+
+
+JOB_CASES = [
+    ("file_roundtrip",
+     'p write("@@F@@", "one")\n'
+     'p read("@@F@@")\n', "nil\none\n"),
+    ("append_grows",
+     'write("@@F@@", "a")\n'
+     'append("@@F@@", "b")\n'
+     'append("@@F@@", "c")\n'
+     'p read("@@F@@")\n', "abc\n"),
+    ("write_bad_path",
+     'r = write("/nope/nowhere/x.txt", "no")\n'
+     'p is_err(r), len(errmsg(r)) > 10\n', "true true\n"),
+    ("append_bad_path",
+     'r = append("/nope/nowhere/x.txt", "no")\n'
+     'p is_err(r)\n', "true\n"),
+    ("env_set",
+     'p env("KYRE_TEST_KEY")\n', "from-the-test\n"),
+    ("env_unset_nil",
+     'p env("KYRE_NOT_SET_AT_ALL")\n', "nil\n"),
+    ("env_default",
+     'p env("KYRE_NOT_SET_AT_ALL", "fallback")\n', "fallback\n"),
+    ("env_set_wins",
+     'p env("KYRE_TEST_KEY", "fallback")\n', "from-the-test\n"),
+    ("gunzip_file",
+     'p gunzip(read("@@GZ@@"))\n', '{"gz": true, "n": 7}\n\n'),
+    ("gunzip_plain_passthrough",
+     'p gunzip("no gzip here")\n', "no gzip here\n"),
+    ("gunzip_http_body",
+     'r = http_get("http://127.0.0.1:@@PORT@@/gzip")\n'
+     'p r["headers"]["content-encoding"], json_parse(r["body"])["who"]\n', "gzip gzip\n"),
+]
+
+
+def run_job(src, name, td, gzpath):
+    path = os.path.join(td, name + ".kyre")
+    with open(path, "w") as fh:
+        fh.write(src.replace("@@PORT@@", str(NET2_PORT))
+                    .replace("@@F@@", os.path.join(td, "out.txt"))
+                    .replace("@@GZ@@", gzpath))
+    binary = kyrec.build(path)
+    e = dict(os.environ)
+    e["KYRE_TEST_KEY"] = "from-the-test"
+    e.pop("KYRE_NOT_SET_AT_ALL", None)
     return subprocess.run([binary], capture_output=True, text=True, timeout=60, env=e)
 
 
@@ -717,6 +777,37 @@ def main():
         if res.stdout != "stub reply to: hi\n":
             fails.append(("talk_example", "want %r, got %r" % ("stub reply to: hi\n", res.stdout)))
 
+    total += 1
+    with tempfile.TemporaryDirectory() as td:
+        binary = kyrec.build(os.path.join(ROOT, "examples", "writeup.kyre"))
+        e = dict(os.environ)
+        e["OPENAI_API_KEY"] = "test-key"
+        e["KYRE_API_URL"] = "http://127.0.0.1:%d/v1/chat/completions" % STUB_PORT
+        e["KYRE_OUT_DIR"] = td
+        res = subprocess.run([binary, "a test question"], capture_output=True,
+                             text=True, timeout=60, env=e)
+        made = [f for f in os.listdir(td) if f.startswith("answer-")]
+        if not res.stdout.startswith("saved "):
+            fails.append(("writeup_example", "want a saved line, got %r" % (res.stdout,)))
+        elif len(made) != 1:
+            fails.append(("writeup_example", "no answer file was made"))
+        else:
+            with open(os.path.join(td, made[0])) as fh:
+                text = fh.read()
+            if "a test question" not in text or "stub reply to" not in text:
+                fails.append(("writeup_example", "the file says %r" % (text,)))
+
+    # no key: the program must say so and make no file
+    total += 1
+    with tempfile.TemporaryDirectory() as td:
+        binary = kyrec.build(os.path.join(ROOT, "examples", "writeup.kyre"))
+        e = dict(os.environ)
+        e.pop("OPENAI_API_KEY", None)
+        e["KYRE_OUT_DIR"] = td
+        res = subprocess.run([binary, "hi"], capture_output=True, text=True, timeout=60, env=e)
+        if "no OPENAI_API_KEY" not in res.stdout or os.listdir(td):
+            fails.append(("writeup_no_key", "got %r" % (res.stdout,)))
+
     for name, src, must, must_not in EMIT_CASES:
         total += 1
         with tempfile.TemporaryDirectory() as td:
@@ -746,6 +837,23 @@ def main():
                 continue
             if res.stdout != want:
                 fails.append((name, "want %r, got %r" % (want, res.stdout)))
+
+    import gzip as _gz
+    for name, src, want in JOB_CASES:
+        total += 1
+        with tempfile.TemporaryDirectory() as td:
+            gzpath = os.path.join(td, "body.gz")
+            with open(gzpath, "wb") as fh:
+                fh.write(_gz.compress(b'{"gz": true, "n": 7}\n'))
+            try:
+                res = run_job(src, name, td, gzpath)
+            except Exception as e:  # noqa: BLE001
+                fails.append((name, "crashed: %r" % (e,)))
+                continue
+            if res.stdout != want:
+                fails.append((name, "want %r, got %r" % (want, res.stdout)))
+            elif res.returncode != 0:
+                fails.append((name, "exit %d: %s" % (res.returncode, res.stderr)))
 
     for name, why in fails:
         print("FAIL %-28s %s" % (name, why))

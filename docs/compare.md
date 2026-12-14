@@ -399,3 +399,17 @@ came out at 182.5 ms instead of its usual 110 to 125 ms.
 
 A program that uses `http_get` or `http_send` links OpenSSL, so its binary is
 bigger; a program that does not is unaffected.
+
+## Kyre 1.3.0
+
+The four programs after files, the environment, gzip and the header map:
+
+| task | Kyre ms | Python ms | Rust ms | Python / Kyre | Kyre / Rust |
+|---|---|---|---|---|---|
+| loop | 17.193 | 533.261 | 17.140 | 31.0x | 1.00x |
+| fib | 1.325 | 83.774 | 1.961 | 63.2x | 0.68x |
+| sieve | 141.949 | 4760.780 | 129.002 | 33.5x | 1.10x |
+| wordfreq | 0.051 | 0.540 | 0.089 | 10.6x | 0.57x |
+
+Code length did not change: 40 lines and 758 characters for Kyre, 65 and 1153
+for Python.

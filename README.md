@@ -4,7 +4,7 @@ A small, fast programming language built for code written by AI.
 
 By **Hudson Dukette**.
 
-Version 1.2.0. Docs: https://kyre-docs-pmeatg.freebuff.site
+Version 1.3.0. Docs: https://kyre-docs-pmeatg.freebuff.site
 
 Kyre aims at three things:
 
@@ -73,10 +73,10 @@ opt-level=3 -C target-cpu=native`.
 
 | task | Kyre | Python | Rust | Kyre vs Python | Kyre vs Rust |
 |---|---|---|---|---|---|
-| loop, 5M hash rounds | 18.7 ms | 364.6 ms | 17.8 ms | 19.5x faster | 1.05x slower |
-| fib(30) | 1.25 ms | 108.2 ms | 1.93 ms | 86.4x faster | 1.54x faster |
-| sieve to 1,000,000 | 119.1 ms | 4757 ms | 182.5 ms | 40.0x faster | 1.53x faster |
-| word count | 0.083 ms | 0.561 ms | 0.083 ms | 6.8x faster | level |
+| loop, 5M hash rounds | 17.2 ms | 533.3 ms | 17.1 ms | 31.0x faster | level |
+| fib(30) | 1.33 ms | 83.8 ms | 1.96 ms | 63.2x faster | 1.48x faster |
+| sieve to 1,000,000 | 141.9 ms | 4761 ms | 129.0 ms | 33.5x faster | 1.10x slower |
+| word count | 0.051 ms | 0.540 ms | 0.089 ms | 10.6x faster | 1.75x faster |
 
 Kyre is faster than Python on all four tasks, faster than Rust on `fib` and the
 sieve in this run, and level with Rust on the counting loop. The machine moves by 10 to 25
@@ -111,46 +111,71 @@ the word count at 9 against 17.
 | path | what it is |
 |---|---|
 | `kyre`, `duk` | the commands (`duk` is the old short name, same compiler) |
-| `kyre.py` | the whole compiler: 2,725 lines |
-| `rt/kyrert.h` | the C runtime every program uses: 2,580 lines |
+| `kyre.py` | the whole compiler: 2,751 lines |
+| `rt/kyrert.h` | the C runtime every program uses: 2,881 lines |
 | `lib/std.kyre` | the standard library, written in Kyre |
 | `docs/` | the manual: install, first program, syntax, library, comparison |
 | `bench/` | the same four tasks in Kyre, Python and Rust, and `run.py` |
-| `tests/` | 238 tests, run with `kyre test` |
-| `examples/` | a Markov generator, a word-frequency CLI, a JSONL extractor and a model talker |
+| `tests/` | 251 tests, run with `kyre test` |
+| `examples/` | a Markov generator, a word-frequency CLI, a JSONL extractor, a model talker and a job runner |
 
-## Kyre 1.2
+## Kyre 1.3
 
-Version 1.2 speaks HTTPS, using the OpenSSL already on the machine. A Kyre
-program can now read a real public API.
+Version 1.3 lets one Kyre program do a whole job on its own: read a key from the
+environment, call a model, and save the answer to a file.
 
-What 1.2 includes: `http_get(url, ms)` and `http_send(method, url, body, ms)`
-for `http://` and `https://`, redirect following (5 hops), chunked transfer
-decoding, and a kept connection so a second request to the same host reuses the
-socket. The server certificate is checked by default.
+What 1.3 includes: `write(path, text)` and `append(path, text)` that give back
+an error value, `env(name)` and `env(name, default)`, `now()` for a timestamp,
+gzip decoding built into the client and as `gunzip(bytes)`, and a `request`
+call that takes headers of your own, so a key can be sent. `examples/writeup.kyre`
+is the whole job in one file.
 
-What you need for https: the OpenSSL headers at build time.
+What 1.3 does not have, and is honest about:
 
-- Debian or Ubuntu: `sudo apt install libssl-dev`
-- Fedora: `sudo dnf install openssl-devel`
-- macOS: `brew install openssl`
-- If they live in another folder: set `KYRE_SSL_INC` and `KYRE_SSL_LIB`.
-
-Without them the build stops with a message that says exactly this. A program
-that never asks for a URL does not need OpenSSL at all: the linker flags
-`-lssl -lcrypto` go in only when the program calls `http_get` or `http_send`.
-
-What 1.2 does not have, and is honest about:
-
-- No gzip or br decoding. The client does not ask for them, so a server sends
-  plain bytes.
-- No proxy, no cookies, no HTTP/2. One request at a time, over HTTP/1.1.
-- Keep-alive is one kept connection, not a pool. A request to a different host
-  closes it.
-- No way to write a file. A reply goes to stdout.
-- Freeing covers strings a loop builds and drops, not everything. A value
-  stored in a list, a map or a field is kept. There is no collector.
+- No collector. A value stored in a list, a map or a field is kept.
+- No cookies, no proxy, no HTTP/2, and no gzip other than the one the client
+  decodes (it sends `Accept-Encoding: gzip` and decodes the reply).
+- No file delete, rename or directory listing. `write`, `append` and `read`
+  only.
+- No threads. One request at a time.
 - `kyre run` compiles the C first, so it starts in about 0.7 to 0.9 s.
+
+## New in 1.3.0
+
+- **Files.** `write(path, text)` makes the file or replaces it, `append(path,
+  text)` adds to the end. Both give back `nil` or an error value with `errmsg`.
+  `read(path)` reads it back. `write` with two values is now a file write;
+  `write` with one value still prints with no line end, as before.
+
+```kyre
+write("out.txt", "hello\n")
+append("out.txt", "more\n")
+p read("out.txt")            # hello
+```
+  A path that cannot be written gives `error: cannot write /nope/x.txt: No such
+  file or directory`.
+
+- **Environment.** `env("OPENAI_API_KEY")` gives the text or `nil`;
+  `env("KYRE_MODEL", "gpt-4o-mini")` gives the default when the name is unset.
+  The key stays in the environment, never in the source.
+
+- **gzip.** The client sends `Accept-Encoding: gzip` and decodes a gzipped body
+  itself. `gunzip(bytes)` does the same in a program, and hands plain bytes back
+  as they are. The inflater is 200 lines of plain C in the runtime, so nothing
+  has to be installed. Checked against `https://api.github.com`, which answers
+  `content-encoding: gzip`: the body parsed to the same JSON as the curl call.
+
+- **Headers of your own.** `request(method, url, body, headers, ms)` takes a map
+  of headers, so a program can send `Authorization: Bearer …` or anything else.
+  `http_get` and `http_send` are the same call without them.
+
+- **`examples/writeup.kyre`**: reads `OPENAI_API_KEY`, asks an OpenAI-shaped
+  endpoint one question, reads the answer, and saves it as
+  `answer-<timestamp>.md` in `KYRE_OUT_DIR`. No key was on the machine that
+  built this release, so it was run against `tools/stub_model.py`, and the
+  output says `stub reply to: …`, not a model reply.
+
+- 251 tests, run with `kyre test`.
 
 ## New in 1.2.0
 

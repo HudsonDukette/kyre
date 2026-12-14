@@ -19,6 +19,8 @@
 #include <netdb.h>
 #include <unistd.h>
 #include <stdint.h>
+#include <errno.h>
+#include <sys/time.h>
 #include <time.h>
 
 /* Hot, small functions are inlined into the program: a map lookup is a few
@@ -2102,6 +2104,267 @@ KX_HOT KVal kx_http_post(KVal host, KVal port, KVal path, KVal body, KVal ms_lim
   free(in.p);
   return out;
 }
+/* ---------- files, the environment, and gzip ---------- */
+
+/* write(path, text) and append(path, text). Both give back nil or an error
+ * value, so a program can save its work and say what went wrong. */
+KX_HOT KVal kx_write_file(KVal path, KVal text, int adding, long long line) {
+  KStr p = kx_str_of_val(path);
+  KStr t = kx_str_of_val(text);
+  char name[4096];
+  if (p.n >= (long long)sizeof name) return kx_err(kx_str("the path is too long"), line);
+  memcpy(name, p.p, (size_t)p.n);
+  name[p.n] = 0;
+  FILE *f = fopen(name, adding ? "ab" : "wb");
+  if (!f) {
+    char buf[4200];
+    snprintf(buf, sizeof buf, "cannot %s %s: %s", adding ? "append to" : "write", name,
+             strerror(errno));
+    return kx_err(kx_str(buf), line);
+  }
+  if (t.n > 0 && fwrite(t.p, 1, (size_t)t.n, f) != (size_t)t.n) {
+    char buf[4200];
+    snprintf(buf, sizeof buf, "cannot %s %s: %s", adding ? "append to" : "write", name,
+             strerror(errno));
+    fclose(f);
+    return kx_err(kx_str(buf), line);
+  }
+  if (fclose(f) != 0) {
+    char buf[4200];
+    snprintf(buf, sizeof buf, "cannot finish writing %s: %s", name, strerror(errno));
+    return kx_err(kx_str(buf), line);
+  }
+  return kx_nil();
+}
+
+/* env(name) and env(name, default). An unset name gives nil, or the default. */
+KX_HOT KVal kx_env(KVal name, KVal dflt, int has_default) {
+  KStr n = kx_str_of_val(name);
+  char key[512];
+  if (n.n >= (long long)sizeof key) return has_default ? dflt : kx_nil();
+  memcpy(key, n.p, (size_t)n.n);
+  key[n.n] = 0;
+  const char *v = getenv(key);
+  if (!v) return has_default ? dflt : kx_nil();
+  return kx_strn(v, (long long)strlen(v));
+}
+
+/* ---------- gzip, in plain C, so no library has to be installed ---------- */
+
+typedef struct {
+  const unsigned char *in;
+  long long n, at;
+  unsigned long long bits;
+  int got;
+  int bad;
+} KInflate;
+
+static unsigned kx_fl_get(KInflate *z, int need) {
+  while (z->got < need) {
+    if (z->at >= z->n) {
+      z->bad = 1;
+      return 0;
+    }
+    z->bits |= (unsigned long long)z->in[z->at++] << z->got;
+    z->got += 8;
+  }
+  unsigned v = (unsigned)(z->bits & ((1ULL << need) - 1));
+  z->bits >>= need;
+  z->got -= need;
+  return v;
+}
+
+typedef struct { short count[16]; short sym[288]; } KHuff;
+
+static void kx_fl_build(KHuff *h, const unsigned char *lens, int n) {
+  short offs[16];
+  for (int i = 0; i < 16; i++) h->count[i] = 0;
+  for (int i = 0; i < n; i++) h->count[lens[i]]++;
+  h->count[0] = 0;
+  offs[0] = 0;
+  for (int i = 1; i < 16; i++) offs[i] = (short)(offs[i - 1] + h->count[i - 1]);
+  for (int i = 0; i < n; i++)
+    if (lens[i]) h->sym[offs[lens[i]]++] = (short)i;
+}
+
+static int kx_fl_decode(KInflate *z, const KHuff *h) {
+  int code = 0, first = 0, index = 0;
+  for (int len = 1; len < 16; len++) {
+    code |= (int)kx_fl_get(z, 1);
+    if (z->bad) return -1;
+    int count = h->count[len];
+    if (code - count < first) return h->sym[index + (code - first)];
+    index += count;
+    first = (first + count) << 1;
+    code <<= 1;
+  }
+  z->bad = 1;
+  return -1;
+}
+
+static const short KX_LBASE[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+                                   35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+static const short KX_LEXT[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+                                  3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+static const short KX_DBASE[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129,
+                                   193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097,
+                                   6145, 8193, 12289, 16385, 24577};
+static const short KX_DEXT[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
+                                  6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+/* one deflate stream into out; gives 1 on success */
+static int kx_inflate(KInflate *z, KBuf *out) {
+  int last = 0;
+  while (!last && !z->bad) {
+    last = (int)kx_fl_get(z, 1);
+    int type = (int)kx_fl_get(z, 2);
+    if (z->bad) break;
+    if (type == 0) {
+      z->bits >>= z->got & 7;
+      z->got -= z->got & 7;
+      int len = (int)kx_fl_get(z, 16);
+      int nlen = (int)kx_fl_get(z, 16);
+      if ((len ^ 0xFFFF) != nlen) {
+        z->bad = 1;
+        break;
+      }
+      while (len-- > 0) {
+        unsigned c = kx_fl_get(z, 8);
+        if (z->bad) break;
+        char ch = (char)c;
+        kb_add(out, &ch, 1);
+      }
+      continue;
+    }
+    KHuff lit, dist;
+    if (type == 1) {
+      unsigned char lens[288];
+      for (int i = 0; i < 144; i++) lens[i] = 8;
+      for (int i = 144; i < 256; i++) lens[i] = 9;
+      for (int i = 256; i < 280; i++) lens[i] = 7;
+      for (int i = 280; i < 288; i++) lens[i] = 8;
+      kx_fl_build(&lit, lens, 288);
+      for (int i = 0; i < 30; i++) lens[i] = 5;
+      kx_fl_build(&dist, lens, 30);
+    } else if (type == 2) {
+      static const unsigned char order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+      int hlit = (int)kx_fl_get(z, 5) + 257;
+      int hdist = (int)kx_fl_get(z, 5) + 1;
+      int hclen = (int)kx_fl_get(z, 4) + 4;
+      if (z->bad) break;
+      unsigned char cl[19];
+      memset(cl, 0, sizeof cl);
+      for (int i = 0; i < hclen; i++) cl[order[i]] = (unsigned char)kx_fl_get(z, 3);
+      KHuff clh;
+      kx_fl_build(&clh, cl, 19);
+      unsigned char lens[320];
+      int i = 0;
+      while (i < hlit + hdist) {
+        int sym = kx_fl_decode(z, &clh);
+        if (sym < 0) break;
+        if (sym < 16) {
+          lens[i++] = (unsigned char)sym;
+        } else if (sym == 16) {
+          if (i == 0) {
+            z->bad = 1;
+            break;
+          }
+          int rep = 3 + (int)kx_fl_get(z, 2);
+          unsigned char prev = lens[i - 1];
+          while (rep-- > 0 && i < 320) lens[i++] = prev;
+        } else if (sym == 17) {
+          int rep = 3 + (int)kx_fl_get(z, 3);
+          while (rep-- > 0 && i < 320) lens[i++] = 0;
+        } else {
+          int rep = 11 + (int)kx_fl_get(z, 7);
+          while (rep-- > 0 && i < 320) lens[i++] = 0;
+        }
+      }
+      if (z->bad) break;
+      kx_fl_build(&lit, lens, hlit);
+      kx_fl_build(&dist, lens + hlit, hdist);
+    } else {
+      z->bad = 1;
+      break;
+    }
+    for (;;) {
+      int sym = kx_fl_decode(z, &lit);
+      if (sym < 0) break;
+      if (sym < 256) {
+        char ch = (char)sym;
+        kb_add(out, &ch, 1);
+      } else if (sym == 256) {
+        break;
+      } else {
+        sym -= 257;
+        if (sym >= 29) {
+          z->bad = 1;
+          break;
+        }
+        int len = KX_LBASE[sym] + (int)kx_fl_get(z, KX_LEXT[sym]);
+        int dsym = kx_fl_decode(z, &dist);
+        if (dsym < 0 || dsym >= 30) {
+          z->bad = 1;
+          break;
+        }
+        int back = KX_DBASE[dsym] + (int)kx_fl_get(z, KX_DEXT[dsym]);
+        if (back <= 0 || back > out->n) {
+          z->bad = 1;
+          break;
+        }
+        for (int k = 0; k < len; k++) {
+          char ch = out->p[out->n - back];
+          kb_add(out, &ch, 1);
+        }
+      }
+    }
+  }
+  return z->bad ? 0 : 1;
+}
+
+/* gunzip(text): the bytes a gzip body holds. A gzip file starts with 1f 8b;
+ * plain bytes are handed back as they are, so a body may be tried blindly. */
+static KVal kx_gunzip(KVal v, long long line) {
+  KStr s = kx_str_of_val(v);
+  const unsigned char *in = (const unsigned char *)s.p;
+  long long n = s.n;
+  if (n == 0) return kx_str("");
+  if (n < 18 || in[0] != 0x1f || in[1] != 0x8b) return kx_strn(s.p, s.n);
+  int flags = in[3];
+  long long at = 10;
+  if (flags & 4) {                                  /* an extra field */
+    if (at + 2 > n) return kx_err(kx_str("this gzip body is cut short"), line);
+    long long xlen = in[at] | ((long long)in[at + 1] << 8);
+    at += 2 + xlen;
+  }
+  if (flags & 8) {                                  /* a file name */
+    while (at < n && in[at]) at++;
+    at++;
+  }
+  if (flags & 16) {                                 /* a comment */
+    while (at < n && in[at]) at++;
+    at++;
+  }
+  if (flags & 2) at += 2;                           /* a header check */
+  if (at >= n) return kx_err(kx_str("this gzip body is cut short"), line);
+  KInflate z;
+  z.in = in;
+  z.n = n;
+  z.at = at;
+  z.bits = 0;
+  z.got = 0;
+  z.bad = 0;
+  KBuf out = {0};
+  int ok = kx_inflate(&z, &out);
+  if (!ok) {
+    if (out.p) free(out.p);
+    return kx_err(kx_str("this gzip body is not readable"), line);
+  }
+  KVal res = kx_strn(out.p ? out.p : "", out.n);
+  if (out.p) free(out.p);
+  return res;
+}
+
 /* ---------- HTTP and HTTPS: URLs, redirects, chunked, keep-alive ---------- */
 
 #ifdef KX_TLS
@@ -2405,10 +2668,17 @@ static void kx_h_lower(char *p, long long n) {
     if (p[i] >= 'A' && p[i] <= 'Z') p[i] = (char)(p[i] - 'A' + 'a');
 }
 
+/* seconds since 1970, as a float, so a program can stamp its own files */
+KX_HOT double kx_now_secs(void) {
+  struct timeval tv;
+  gettimeofday(&tv, 0);
+  return (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
+}
+
 /* One request, following redirects and decoding chunked bodies. The reply is a
- * map: status, headers, body, url. */
-static KVal kx_http_do(KVal method_v, KVal url_v, KVal body_v, long long ms,
-                       long long line) {
+ * map: status, headers, body, url. A map of extra headers may carry a key. */
+static KVal kx_http_do(KVal method_v, KVal url_v, KVal body_v, KVal extra_h,
+                       long long ms, long long line) {
   KStr method = kx_str_of_val(method_v);
   KStr body = kx_str_of_val(body_v);
   KStr url = kx_str_of_val(url_v);
@@ -2437,6 +2707,20 @@ static KVal kx_http_do(KVal method_v, KVal url_v, KVal body_v, long long ms,
     kb_add(&req, hosth, (long long)strlen(hosth));
     kb_adds(&req, "\r\nConnection: keep-alive\r\nAccept: application/json\r\n");
     kb_adds(&req, "User-Agent: kyre\r\n");
+    kb_adds(&req, "Accept-Encoding: gzip\r\n");
+    if (extra_h.t == T_MAP) {
+      KVal ks = kx_map_keys(extra_h.u.m);
+      for (long long hi = 0; hi < ks.u.l->n; hi++) {
+        KVal k = ks.u.l->a[hi];
+        KVal v = kx_map_get(extra_h.u.m, k);
+        if (k.t != T_STR || v.t != T_STR) continue;
+        /* a header added by hand wins over the one above */
+        kb_add(&req, k.u.s.p, k.u.s.n);
+        kb_adds(&req, ": ");
+        kb_add(&req, v.u.s.p, v.u.s.n);
+        kb_adds(&req, "\r\n");
+      }
+    }
     if (body.n) {
       char lenbuf[32];
       snprintf(lenbuf, sizeof lenbuf, "%lld", body.n);
@@ -2557,10 +2841,21 @@ static KVal kx_http_do(KVal method_v, KVal url_v, KVal body_v, long long ms,
       return kx_err(kx_str("too many redirects"), line);
     }
 
+    KVal bodyv = kx_strn(out.p ? out.p : "", out.n);
+    KVal enc = kx_map_get(hm, kx_str("content-encoding"));
+    if (enc.t == T_STR && enc.u.s.n >= 4) {
+      char e[16];
+      long long k = enc.u.s.n < 15 ? enc.u.s.n : 15;
+      memcpy(e, enc.u.s.p, (size_t)k);
+      e[k] = 0;
+      for (long long i = 0; i < k; i++)
+        if (e[i] >= 'A' && e[i] <= 'Z') e[i] = (char)(e[i] - 'A' + 'a');
+      if (strstr(e, "gzip")) bodyv = kx_gunzip(bodyv, line);
+    }
     KVal res = kx_map_of(4,
       kx_str("status"), kx_int(status),
       kx_str("headers"), kx_map_val(hm),
-      kx_str("body"), kx_strn(out.p ? out.p : "", out.n),
+      kx_str("body"), bodyv,
       kx_str("url"), kx_strn(cur, (long long)strlen(cur)));
     if (out.p) free(out.p);
     return res;
@@ -2571,10 +2866,16 @@ static KVal kx_http_do(KVal method_v, KVal url_v, KVal body_v, long long ms,
 /* http_get(url, ms) and http_send(method, url, body, ms) */
 KX_HOT KVal kx_http_get(KVal url, KVal ms, long long line) {
   long long limit = ms.t == T_NIL ? 30000 : (ms.t == T_FLT ? (long long)ms.u.d : kx_as_int(ms, line));
-  return kx_http_do(kx_str("GET"), url, kx_str(""), limit, line);
+  return kx_http_do(kx_str("GET"), url, kx_str(""), kx_nil(), limit, line);
 }
 
 KX_HOT KVal kx_http_send(KVal method, KVal url, KVal body, KVal ms, long long line) {
   long long limit = ms.t == T_NIL ? 30000 : (ms.t == T_FLT ? (long long)ms.u.d : kx_as_int(ms, line));
-  return kx_http_do(method, url, body, limit, line);
+  return kx_http_do(method, url, body, kx_nil(), limit, line);
+}
+
+/* request(method, url, body, headers, ms): the same, with headers of your own */
+KX_HOT KVal kx_http_request(KVal method, KVal url, KVal body, KVal headers, KVal ms, long long line) {
+  long long limit = ms.t == T_NIL ? 30000 : (ms.t == T_FLT ? (long long)ms.u.d : kx_as_int(ms, line));
+  return kx_http_do(method, url, body, headers, limit, line);
 }
