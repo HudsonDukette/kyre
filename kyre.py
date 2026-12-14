@@ -20,7 +20,7 @@ import shutil
 import sys
 import subprocess
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RT_DIR = os.path.join(HERE, "rt")
 LIB_DIR = os.path.join(HERE, "lib")
@@ -294,6 +294,7 @@ BUILTIN_NAMES = {
     "min", "max", "abs", "sqrt", "floor", "ceil",     "list", "map", "input",
     "argv", "args", "argc", "filter", "err", "is_err", "errmsg", "read", "json_parse", "json_emit", "http_post", "http_get", "http_send",
     "append", "env", "gunzip", "now", "request",
+    "splitlines", "replace", "contains", "starts", "ends", "slice", "find", "index",
 }
 
 
@@ -884,6 +885,8 @@ BUILTIN_RET = {
     "argv": DYN, "args": DYN, "argc": INT,
     "err": DYN, "is_err": BOOL, "errmsg": DYN, "read": DYN,
     "json_parse": DYN, "json_emit": DYN, "http_post": DYN, "http_get": DYN, "http_send": DYN, "append": DYN, "env": DYN, "gunzip": DYN, "now": FLT, "request": DYN,
+    "splitlines": DYN, "replace": DYN, "contains": BOOL, "starts": BOOL, "ends": BOOL,
+    "slice": DYN, "find": INT, "index": INT,
 }
 
 
@@ -1605,7 +1608,7 @@ class Gen:
             if op == "in":
                 cc, tc = self.gen(e[2])
                 cn, tn = self.gen(e[3])
-                return "kx_truth(kx_contains(%s, %s, %d))" % (
+                return "kx_truth(kx_has_key(%s, %s, %d))" % (
                     self.as_dyn(cn, tn, e[4]), self.as_dyn(cc, tc, e[4]), e[4])
             ca, ta = self.gen(e[2])
             cb, tb = self.gen(e[3])
@@ -2228,8 +2231,37 @@ class Gen:
         if name == "trim":
             need(1)
             return "kx_trim(%s, %d)" % (d[0], line), DYN
+        if name == "splitlines":
+            need(1)
+            return "kx_tx_splitlines(%s, %d)" % (d[0], line), DYN
+        if name == "replace":
+            need(3)
+            return "kx_tx_replace(%s, %s, %s, %d)" % (d[0], d[1], d[2], line), DYN
+        if name == "contains":
+            need(2)
+            return "kx_tx_contains(%s, %s)" % (d[0], d[1]), BOOL
+        if name == "starts":
+            need(2)
+            return "kx_tx_starts(%s, %s)" % (d[0], d[1]), BOOL
+        if name == "ends":
+            need(2)
+            return "kx_tx_ends(%s, %s)" % (d[0], d[1]), BOOL
+        if name == "slice":
+            need(3)
+            return "kx_tx_slice(%s, %s, %s, %d)" % (d[0], d[1], d[2], line), DYN
+        if name == "find":
+            need(2)
+            return "kx_tx_find(%s, %s)" % (d[0], d[1]), INT
+        if name == "index":
+            need(2)
+            return "kx_tx_index(%s, %s, %d)" % (d[0], d[1], line), INT
         if name == "sort":
             if len(args) == 2:
+                # sort(l, fn (x) => key) calls the function once per item and
+                # sorts by what it gives back; two-argument functions compare
+                second = e[2][1] if len(e[2]) > 1 else None
+                if second and second[0] == "lambda" and len(second[1]) == 1:
+                    return "kx_tx_sort_key(%s, %s, %d)" % (d[0], d[1], line), DYN
                 return "kx_sort_by(%s, %s, %d)" % (d[0], d[1], line), DYN
             need(1)
             return "kx_sort(%s, %d)" % (d[0], line), DYN

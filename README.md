@@ -4,7 +4,7 @@ A small, fast programming language built for code written by AI.
 
 By **Hudson Dukette**.
 
-Version 1.3.0. Docs: https://kyre-docs-pmeatg.freebuff.site
+Version 1.4.0. Docs: https://kyre-docs-pmeatg.freebuff.site
 
 Kyre aims at three things:
 
@@ -116,7 +116,7 @@ the word count at 9 against 17.
 | `lib/std.kyre` | the standard library, written in Kyre |
 | `docs/` | the manual: install, first program, syntax, library, comparison |
 | `bench/` | the same four tasks in Kyre, Python and Rust, and `run.py` |
-| `tests/` | 251 tests, run with `kyre test` |
+| `tests/` | 294 tests, run with `kyre test` |
 | `examples/` | a Markov generator, a word-frequency CLI, a JSONL extractor, a model talker and a job runner |
 
 ## Kyre 1.3
@@ -139,6 +139,56 @@ What 1.3 does not have, and is honest about:
   only.
 - No threads. One request at a time.
 - `kyre run` compiles the C first, so it starts in about 0.7 to 0.9 s.
+
+## New in 1.4.0
+
+- **Text and list calls**, built into the compiler, in C:
+
+```
+split(s, sep)   splitlines(s)   join(l, sep)      trim(s)
+upper(s)        lower(s)        replace(s, a, b)  contains(s, a)
+starts(s, a)    ends(s, a)      slice(s, from, to)
+find(s, a)      index(l, v)
+```
+
+```kyre
+p replace(lower(trim("  Pipe, Token ,pipe ")), ",", " ")
+# pipe  token  pipe
+p splitlines("a\r\nb\n")        # ["a", "b"]
+p split("abc", ",")              # ["abc"]  (separator not there)
+p split("", ",")                 # [""]
+p slice("abcdef", 1, 4)          # bcd
+p slice("abcdef", -3, -1)        # de
+p find("banana", "na")           # 2
+p find("banana", "zz")           # -1
+p index([5, 6, 7], 6)            # 1
+p contains("hello", "ell")       # true
+```
+
+- **`sort` is stable, and takes a key function.** `sort(l)` is a merge sort, so
+  two equal values keep the order they came in. `sort(l, fn (x) => key)` calls
+  the function once for each value and sorts by what it gives back;
+  `sort(l, fn (a, b) => ...)` with two names still compares.
+
+```kyre
+rows = [{"n": 3, "t": "a"}, {"n": 1, "t": "b"}, {"n": 3, "t": "c"}]
+p sort(rows, fn (r) => r["n"])   # 1, then 3 a, then 3 c
+```
+
+  `sort` on 1,000,000 numbers: 170.5 ms, best of three runs, against 167.2 ms
+  for the old `qsort`. So it is 2 % slower, and it asks for one more array of
+  the same size as the list (16 MB for a million values) while it runs. The
+  stable order is what 1.4 buys; the old `qsort` was not stable.
+
+- **`examples/clean.kyre`**: a real text job. It reads a 760,012 byte file,
+  trims every line, drops the empty lines, lowers the case, turns tabs into
+  spaces, splits on whitespace, counts the word pairs and prints the top 20.
+  On 25,472 lines it takes 21.7 ms, best of five runs of the whole program;
+  `examples/clean.py` does the same in Python and takes 48.6 ms. The Kyre output
+  and the Python output are the same 20 lines in the same order.
+  `examples/make_corpus.py` writes the file.
+
+- 294 tests, run with `kyre test`.
 
 ## New in 1.3.0
 

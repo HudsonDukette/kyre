@@ -22,8 +22,16 @@ there. The second layer is a file, `lib/std.kyre`, and you load it with
 | `split(s, sep)` | list | cuts on `sep` |
 | `join(l, sep)` | string | joins the items with `sep` |
 | `upper(s)`, `lower(s)`, `trim(s)` | string | |
-| `sort(l)` | list | sorts in place: numbers or strings |
-| `sort(l, cmp)` | list | sorts in place, `cmp(a, b)` says which comes first |
+| `splitlines(s)` | list | one item per line; `\n`, `\r\n` and `\r` end a line |
+| `replace(s, a, b)` | string | every `a` in `s` becomes `b`; an empty `a` gives `s` back |
+| `contains(s, a)` | bool | is `a` inside `s` |
+| `starts(s, a)`, `ends(s, a)` | bool | does `s` start or end with `a` |
+| `slice(s, from, to)` | string | the text from `from` up to but not `to`; a negative number counts from the end; a range outside gives what is there |
+| `find(s, a)` | int | where `a` first starts in `s`, or `-1` |
+| `index(l, v)` | int | where `v` first is in `l`, or `-1` |
+| `sort(l)` | list | sorts in place, stable: numbers or strings |
+| `sort(l, key)` | list | stable, `key(x)` with one name: sorts by what it gives back |
+| `sort(l, cmp)` | list | stable, `cmp(a, b)` with two names: a negative number puts `a` first |
 | `map(l, f)` | list | a new list, one `f(x)` for each value in `l` |
 | `filter(l, f)` | list | a new list of the values where `f(x)` is true |
 | `reverse(l)` | list | turns the list around |
@@ -44,6 +52,43 @@ there. The second layer is a file, `lib/std.kyre`, and you load it with
 | `json_emit(value)` | string | one line of JSON text from a value |
 | `is_err(v)` | bool | is this value an error |
 | `errmsg(v)` | string | the text inside an error, or `""` |
+
+## Text
+
+```
+split(s, sep)          split(s)          splitlines(s)     join(l, sep)
+trim(s)                upper(s)          lower(s)          replace(s, a, b)
+contains(s, a)         starts(s, a)      ends(s, a)        slice(s, from, to)
+find(s, a)             index(l, v)
+```
+
+```kyre
+line = "  Pipe, Token ,pipe "
+p replace(lower(trim(line)), ",", " ")   # pipe  token  pipe
+p split("a,,b", ",")                     # ["a", "", "b"]
+p split("abc", ",")                      # ["abc"]
+p splitlines("a\r\nb\n")                # ["a", "b"]
+p slice("abcdef", 1, 4)                  # bcd
+p find("banana", "na")                   # 2
+p index(["x", "y"], "y")                 # 1
+p contains("hello", "ell")               # true
+```
+
+An empty text gives `[""]` from `split` and `[]` from `splitlines`. A separator
+that is not there gives the whole text back as one item. `find` and `index`
+give `-1` when they do not find the value.
+
+## Sort
+
+`sort(l)` is stable: two values that compare equal keep the order they came
+in. `sort(l, key)` takes a function with one name and sorts by what it gives
+back; `sort(l, cmp)` takes a function with two names and compares.
+
+```kyre
+rows = [{"n": 3, "t": "a"}, {"n": 1, "t": "b"}, {"n": 3, "t": "c"}]
+p sort(rows, fn (r) => r["n"])            # n: 1, then 3 a, then 3 c
+p sort([3, 1, 2], fn (a, b) => b - a)     # [3, 2, 1]
+```
 
 ## `use std`
 

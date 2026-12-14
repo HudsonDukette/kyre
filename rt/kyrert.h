@@ -666,6 +666,174 @@ static void kx_map_del(KMap *m, KVal key) {
 
 KX_HOT int kx_cmp_val(KVal a, KVal b);
 
+/* ---------- text: splitlines, replace, contains, starts, ends, slice, find,
+ * index, and a stable sort with a key function ---------- */
+
+static long long kx_as_int(KVal v, long long line);
+
+/* a stable merge sort over values; cmp < 0 means "a goes first". Equal values
+ * keep the order they came in. */
+static void kx_merge(KVal *a, KVal *tmp, long long n, int (*cmp)(const void *, const void *)) {
+  if (n < 2) return;
+  long long mid = n / 2;
+  kx_merge(a, tmp, mid, cmp);
+  kx_merge(a + mid, tmp, n - mid, cmp);
+  long long i = 0, j = mid, k = 0;
+  while (i < mid && j < n) {
+    if (cmp(&a[j], &a[i]) < 0) tmp[k++] = a[j++];
+    else tmp[k++] = a[i++];
+  }
+  while (i < mid) tmp[k++] = a[i++];
+  while (j < n) tmp[k++] = a[j++];
+  memcpy(a, tmp, (size_t)n * sizeof(KVal));
+}
+
+/* one line per element; a \\r before the \\n is dropped, and a last empty line
+ * is not counted, the way splitlines works in Python. */
+KX_HOT KVal kx_tx_splitlines(KVal v, long long line) {
+  KStr s = kx_str_of_val(v);
+  KList *out = kx_list_new();
+  if (s.n == 0) return kx_list_val(out);
+  long long start = 0;
+  for (long long i = 0; i <= s.n; i++) {
+    if (i == s.n || s.p[i] == '\n') {
+      long long end = i;
+      if (end > start && s.p[end - 1] == '\r') end--;
+      if (i == s.n && end == start) break;   /* the empty piece after the last \n */
+      kx_list_push(out, kx_strn(s.p + start, end - start));
+      start = i + 1;
+    }
+  }
+  return kx_list_val(out);
+}
+
+KX_HOT KVal kx_tx_replace(KVal sv, KVal av, KVal bv, long long line) {
+  KStr s = kx_str_of_val(sv);
+  KStr a = kx_str_of_val(av);
+  KStr b = kx_str_of_val(bv);
+  if (a.n <= 0) return kx_strn(s.p, s.n);
+  long long hits = 0;
+  for (long long i = 0; i + a.n <= s.n;) {
+    if (memcmp(s.p + i, a.p, (size_t)a.n) == 0) {
+      hits++;
+      i += a.n;
+    } else {
+      i++;
+    }
+  }
+  if (hits == 0) return kx_strn(s.p, s.n);
+  long long need = s.n + hits * (b.n - a.n);
+  if (need < 0) need = 0;
+  char *p = (char *)kx_alloc((size_t)need + 1);
+  long long w = 0;
+  for (long long i = 0; i < s.n;) {
+    if (i + a.n <= s.n && memcmp(s.p + i, a.p, (size_t)a.n) == 0) {
+      if (b.n) memcpy(p + w, b.p, (size_t)b.n);
+      w += b.n;
+      i += a.n;
+    } else {
+      p[w++] = s.p[i++];
+    }
+  }
+  return kx_str_take(p, w);
+}
+
+KX_HOT long long kx_tx_contains(KVal sv, KVal av) {
+  KStr s = kx_str_of_val(sv);
+  KStr a = kx_str_of_val(av);
+  if (a.n == 0) return 1;
+  if (a.n > s.n) return 0;
+  for (long long i = 0; i + a.n <= s.n; i++)
+    if (memcmp(s.p + i, a.p, (size_t)a.n) == 0) return 1;
+  return 0;
+}
+
+KX_HOT long long kx_tx_starts(KVal sv, KVal av) {
+  KStr s = kx_str_of_val(sv);
+  KStr a = kx_str_of_val(av);
+  if (a.n > s.n) return 0;
+  return a.n == 0 || memcmp(s.p, a.p, (size_t)a.n) == 0;
+}
+
+KX_HOT long long kx_tx_ends(KVal sv, KVal av) {
+  KStr s = kx_str_of_val(sv);
+  KStr a = kx_str_of_val(av);
+  if (a.n > s.n) return 0;
+  return a.n == 0 || memcmp(s.p + (s.n - a.n), a.p, (size_t)a.n) == 0;
+}
+
+/* slice(s, from, to): the text from one place to another, clamped to the text.
+ * A negative place counts back from the end. */
+KX_HOT KVal kx_tx_slice(KVal sv, KVal fv, KVal tv, long long line) {
+  KStr s = kx_str_of_val(sv);
+  long long from = kx_as_int(fv, line);
+  long long to = kx_as_int(tv, line);
+  if (from < 0) from += s.n;
+  if (to < 0) to += s.n;
+  if (from < 0) from = 0;
+  if (to > s.n) to = s.n;
+  if (to <= from) return kx_str("");
+  return kx_strn(s.p + from, to - from);
+}
+
+/* find(s, a): where a first sits in s, or -1 */
+KX_HOT long long kx_tx_find(KVal sv, KVal av) {
+  KStr s = kx_str_of_val(sv);
+  KStr a = kx_str_of_val(av);
+  if (a.n == 0) return 0;
+  if (a.n > s.n) return -1;
+  for (long long i = 0; i + a.n <= s.n; i++)
+    if (memcmp(s.p + i, a.p, (size_t)a.n) == 0) return i;
+  return -1;
+}
+
+/* index(l, v): where v first sits in l, or -1 */
+KX_HOT long long kx_tx_index(KVal lv, KVal v, long long line) {
+  if (lv.t != T_LIST) kx_die(line, "index needs a list");
+  for (long long i = 0; i < lv.u.l->n; i++)
+    if (kx_cmp_val(lv.u.l->a[i], v) == 0) return i;
+  return -1;
+}
+
+/* sort(l, fn (item) => key): one call per item, then a stable sort of the keys */
+KX_HOT KVal kx_tx_sort_key(KVal lst, KVal fn, long long line) {
+  if (lst.t != T_LIST) kx_die(line, "sort needs a list");
+  if (fn.t != T_FN) kx_die(line, "the second value of sort must be a function");
+  long long n = lst.u.l->n;
+  if (n < 2) return lst;
+  KVal *keys = (KVal *)kx_alloc((size_t)n * sizeof(KVal));
+  for (long long i = 0; i < n; i++) {
+    KVal one[1];
+    one[0] = lst.u.l->a[i];
+    keys[i] = fn.u.f->call(fn.u.f, 1, one);
+  }
+  /* sort the places, comparing their keys: equal keys keep the first order */
+  long long *idx = (long long *)kx_alloc((size_t)n * sizeof(long long));
+  long long *tmp = (long long *)kx_alloc((size_t)n * sizeof(long long));
+  for (long long i = 0; i < n; i++) idx[i] = i;
+  for (long long width = 1; width < n; width *= 2) {
+    for (long long lo = 0; lo < n; lo += 2 * width) {
+      long long mid = lo + width < n ? lo + width : n;
+      long long hi = lo + 2 * width < n ? lo + 2 * width : n;
+      long long i = lo, j = mid, k = lo;
+      while (i < mid && j < hi) {
+        if (kx_cmp_val(keys[idx[j]], keys[idx[i]]) < 0) tmp[k++] = idx[j++];
+        else tmp[k++] = idx[i++];
+      }
+      while (i < mid) tmp[k++] = idx[i++];
+      while (j < hi) tmp[k++] = idx[j++];
+    }
+    memcpy(idx, tmp, (size_t)n * sizeof(long long));
+  }
+  KList *out = kx_list_new();
+  out->n = 0;
+  out->cap = n;
+  out->a = (KVal *)kx_realloc(out->a, (size_t)n * sizeof(KVal));
+  for (long long i = 0; i < n; i++) out->a[i] = lst.u.l->a[idx[i]];
+  out->n = n;
+  return kx_list_val(out);
+}
+
 static int kx_cmp_qsort(const void *pa, const void *pb) {
   return kx_cmp_val(*(const KVal *)pa, *(const KVal *)pb);
 }
@@ -1085,7 +1253,7 @@ static KVal kx_trim(KVal s, long long line) {
   return kx_str_view(s.u.s.p + a, b - a);
 }
 
-static KVal kx_contains(KVal container, KVal item, long long line) {
+static KVal kx_has_key(KVal container, KVal item, long long line) {
   if (container.t == T_STR) {
     KStr n = kx_str_of_val(item);
     if (n.n == 0) return kx_bool(1);
@@ -1172,7 +1340,12 @@ static KVal kx_sort_by(KVal lst, KVal cmp, long long line) {
   if (cmp.t != T_FN) kx_die(line, "the second value of sort must be a function");
   KFn *save = kx_sortcmp;
   kx_sortcmp = cmp.u.f;
-  qsort(lst.u.l->a, (size_t)lst.u.l->n, sizeof(KVal), kx_cmp_by);
+  long long n = lst.u.l->n;
+  if (n > 1) {
+    KVal *tmp = (KVal *)kx_alloc((size_t)n * sizeof(KVal));
+    kx_merge(lst.u.l->a, tmp, n, kx_cmp_by);
+    free(tmp);
+  }
   kx_sortcmp = save;
   return lst;
 }
@@ -1220,7 +1393,12 @@ KX_HOT KVal kx_map2(KVal a, KVal b, long long line) {
 
 static KVal kx_sort(KVal lst, long long line) {
   if (lst.t != T_LIST) kx_die(line, "sort needs a list");
-  qsort(lst.u.l->a, (size_t)lst.u.l->n, sizeof(KVal), kx_cmp_qsort);
+  long long n = lst.u.l->n;
+  if (n > 1) {
+    KVal *tmp = (KVal *)kx_alloc((size_t)n * sizeof(KVal));
+    kx_merge(lst.u.l->a, tmp, n, kx_cmp_qsort);
+    free(tmp);
+  }
   return lst;
 }
 
@@ -1582,8 +1760,8 @@ static KVal kx_vals(KVal m, long long line) {
 
 static KVal kx_has(KVal m, KVal k, long long line) {
   if (m.t == T_MAP) return kx_bool(kx_map_has(m.u.m, k));
-  if (m.t == T_LIST) return kx_contains(m, k, line);
-  if (m.t == T_STR) return kx_contains(m, k, line);
+  if (m.t == T_LIST) return kx_has_key(m, k, line);
+  if (m.t == T_STR) return kx_has_key(m, k, line);
   kx_die(line, "has needs a map, a list or a string");
   return kx_bool(0);
 }

@@ -1,0 +1,26 @@
+# clean.kyre - trim, drop empty lines, lower, split, count word pairs, top 20
+t0 = now()
+raw = read("examples/corpus.txt")
+lines = []
+for line in splitlines(raw)
+    line = replace(lower(trim(line)), "\t", " ")
+    if line != "" push(lines, line)
+counts = {}
+for line in lines
+    keep = []
+    for w in split(line, " ")
+        if w != "" push(keep, w)
+    i = 0
+    while i + 1 < len(keep)
+        k = keep[i] + " " + keep[i+1]
+        if has(counts, k) counts[k] = counts[k] + 1
+        else counts[k] = 1
+        i += 1
+rows = []
+for k in counts push(rows, {"pair": k, "n": counts[k]})
+rows = sort(rows, fn (r) => 0 - r["n"])
+i = 0
+while i < 20 and i < len(rows)
+    p rows[i]["pair"], rows[i]["n"]
+    i += 1
+p "elapsed ms:", (now() - t0) * 1000

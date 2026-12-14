@@ -413,3 +413,40 @@ The four programs after files, the environment, gzip and the header map:
 
 Code length did not change: 40 lines and 758 characters for Kyre, 65 and 1153
 for Python.
+
+## Kyre 1.4.0
+
+The same four programs after the text calls and the stable `sort`. Nothing on
+their hot path changed.
+
+| task | Kyre ms | Python ms | Rust ms | Python / Kyre | Kyre / Rust |
+|---|---|---|---|---|---|
+| loop | 17.626 | 363.790 | 16.280 | 20.6x | 1.08x |
+| fib | 1.412 | 101.160 | 3.166 | 71.6x | 0.45x |
+| sieve | 93.464 | 3358.710 | 116.009 | 35.9x | 0.81x |
+| wordfreq | 0.053 | 0.351 | 0.052 | 6.6x | 1.02x |
+
+Code length is the same as 1.3.0: 40 lines and 758 characters for Kyre, 65 and
+1153 for Python, 34.3 % fewer characters.
+
+### `sort` on 1,000,000 numbers
+
+One program, built once with each runtime, best of three runs:
+
+| sort | best ms | runs |
+|---|---|---|
+| old `qsort`, not stable | 167.2 | 167.2, 183.7, 243.0 |
+| new merge sort, stable | 170.5 | 170.5, 203.9, 202.6 |
+
+The stable sort is 2 % slower on this machine, inside the 10 to 25 % spread
+between runs. It also needs a second array of the list's size (16 MB for a
+million values) while it merges.
+
+### Clean a text file, 760,012 bytes
+
+| program | Kyre | Python | Kyre is |
+|---|---|---|---|
+| clean, top 20 word pairs | 21.7 ms | 48.6 ms | 2.2x faster |
+
+Whole program, best of five runs, same file and same output. The program's own
+clock: Kyre 22.2 ms, Python 35.6 ms.

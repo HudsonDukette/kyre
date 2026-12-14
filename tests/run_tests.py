@@ -644,6 +644,65 @@ def run_job(src, name, td, gzpath):
     e.pop("KYRE_NOT_SET_AT_ALL", None)
     return subprocess.run([binary], capture_output=True, text=True, timeout=60, env=e)
 
+TEXT_CASES = [
+    ("split_basic", 'p split("a,b,c", ",")\n', '["a", "b", "c"]\n'),
+    ("split_no_sep", 'p split("abc", ",")\n', '["abc"]\n'),
+    ("split_empty", 'p split("", ",")\n', '[""]\n'),
+    ("split_multi_char", 'p split("a::b::c", "::")\n', '["a", "b", "c"]\n'),
+    ("splitlines_lf", 'p splitlines("a\\nb\\nc")\n', '["a", "b", "c"]\n'),
+    ("splitlines_crlf", 'p splitlines("a\\r\\nb\\r\\n")\n', '["a", "b"]\n'),
+    ("splitlines_empty", 'p splitlines("")\n', "[]\n"),
+    ("splitlines_no_end", 'p splitlines("only")\n', '["only"]\n'),
+    ("join_basic", 'p join(["a", "b", "c"], "-")\n', "a-b-c\n"),
+    ("join_empty_list", 'p "[" + join([], "-") + "]"\n', "[]\n"),
+    ("join_empty_sep", 'p join(["a", "b"], "")\n', "ab\n"),
+    ("trim_mixed", 'p "[" + trim("  hi there  ") + "]"\n', "[hi there]\n"),
+    ("trim_empty", 'p "[" + trim("") + "]"\n', "[]\n"),
+    ("upper_lower", 'p upper("aBc"), lower("aBc")\n', "ABC abc\n"),
+    ("upper_empty", 'p "[" + upper("") + "]"\n', "[]\n"),
+    ("replace_hit", 'p replace("banana", "an", "AN")\n', "bANANa\n"),
+    ("replace_miss", 'p replace("banana", "zz", "!")\n', "banana\n"),
+    ("replace_empty_pattern", 'p replace("abc", "", "-")\n', "abc\n"),
+    ("replace_drop", 'p replace("a-b-c", "-", "")\n', "abc\n"),
+    ("contains_true", 'p contains("hello", "ell")\n', "true\n"),
+    ("contains_false", 'p contains("hello", "zz")\n', "false\n"),
+    ("contains_empty", 'p contains("hello", ""), contains("", "")\n', "true true\n"),
+    ("starts_ends", 'p starts("hello", "he"), ends("hello", "lo")\n', "true true\n"),
+    ("starts_longer", 'p starts("hi", "hello"), ends("hi", "hello")\n', "false false\n"),
+    ("slice_mid", 'p slice("abcdef", 1, 4)\n', "bcd\n"),
+    ("slice_past_end", 'p slice("abcdef", 0, 99)\n', "abcdef\n"),
+    ("slice_reversed", 'p "[" + slice("abcdef", 4, 2) + "]"\n', "[]\n"),
+    ("slice_negative", 'p slice("abcdef", -3, -1)\n', "de\n"),
+    ("slice_empty_text", 'p "[" + slice("", 0, 3) + "]"\n', "[]\n"),
+    ("find_hit", 'p find("banana", "na")\n', "2\n"),
+    ("find_miss", 'p find("banana", "zz")\n', "-1\n"),
+    ("find_empty", 'p find("abc", "")\n', "0\n"),
+    ("index_hit", 'p index([5, 6, 7], 6)\n', "1\n"),
+    ("index_miss", 'p index([5, 6, 7], 9)\n', "-1\n"),
+    ("index_empty_list", 'p index([], 1)\n', "-1\n"),
+    ("sort_numbers", 'p sort([3, 1, 2])\n', "[1, 2, 3]\n"),
+    ("sort_text", 'p sort(["b", "a", "c"])\n', '["a", "b", "c"]\n'),
+    ("sort_empty", 'p sort([])\n', "[]\n"),
+    ("sort_one", 'p sort([7])\n', "[7]\n"),
+    ("sort_by_key", 'p sort([{"n": 2, "t": "x"}, {"n": 1, "t": "y"}], fn (r) => r["n"])\n',
+     "[{n: 1, t: y}, {n: 2, t: x}]\n"),
+    ("sort_stable_key",
+     'rows = [{"k": 2, "v": "a"}, {"k": 1, "v": "b"}, {"k": 2, "v": "c"}, {"k": 1, "v": "d"}]\n'
+     's = sort(rows, fn (r) => r["k"])\n'
+     'out = []\n'
+     'for r in s push(out, r["v"])\n'
+     'p join(out, "")\n', "bdac\n"),
+    ("sort_stable_plain",
+     'a = [3, 1, 3, 1, 2, 3, 1]\n'
+     'p sort(a)\n', "[1, 1, 1, 2, 3, 3, 3]\n"),
+    ("sort_stable_comparator",
+     'rows = [{"k": 2, "v": "a"}, {"k": 1, "v": "b"}, {"k": 2, "v": "c"}]\n'
+     's = sort(rows, fn (x, y) => x["k"] - y["k"])\n'
+     'out = []\n'
+     'for r in s push(out, r["v"])\n'
+     'p join(out, "")\n', "bac\n"),
+]
+
 
 def run_one(src, name, tmpdir, args=()):
     path = os.path.join(tmpdir, name + ".kyre")
@@ -847,6 +906,19 @@ def main():
                 fh.write(_gz.compress(b'{"gz": true, "n": 7}\n'))
             try:
                 res = run_job(src, name, td, gzpath)
+            except Exception as e:  # noqa: BLE001
+                fails.append((name, "crashed: %r" % (e,)))
+                continue
+            if res.stdout != want:
+                fails.append((name, "want %r, got %r" % (want, res.stdout)))
+            elif res.returncode != 0:
+                fails.append((name, "exit %d: %s" % (res.returncode, res.stderr)))
+
+    for name, src, want in TEXT_CASES:
+        total += 1
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                res = run_one(src, name, td)
             except Exception as e:  # noqa: BLE001
                 fails.append((name, "crashed: %r" % (e,)))
                 continue
