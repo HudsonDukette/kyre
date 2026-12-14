@@ -16,6 +16,10 @@
 #include <stdint.h>
 #include <time.h>
 
+/* Hot, small functions are inlined into the program: a map lookup is a few
+ * calls deep, and the calls cost more than the work inside them. */
+#define KX_HOT static inline __attribute__((always_inline))
+
 typedef struct KVal KVal;
 typedef struct KList KList;
 typedef struct KMap KMap;
@@ -31,18 +35,6 @@ struct KList {
   long long n, cap;
 };
 
-typedef struct {
-  char *k;
-  long long kn;
-  int state; /* 0 empty, 1 used, 2 tombstone */
-  KVal *v;
-} KEnt;
-
-struct KMap {
-  KEnt *e;
-  long long cap, n, used;
-};
-
 enum { T_NIL = 0, T_INT, T_FLT, T_BOOL, T_STR, T_LIST, T_MAP };
 
 struct KVal {
@@ -54,6 +46,20 @@ struct KVal {
     KList *l;
     KMap *m;
   } u;
+};
+
+typedef struct {
+  uint64_t h;   /* 0 empty, 1 tombstone, else the key's hash (never 0 or 1) */
+  long long kn; /* key length in bytes */
+  uint64_t k8;  /* the first eight key bytes, zero padded: short keys compare
+                 * with one load instead of a walk along the bytes */
+  char *k;      /* the key's bytes, borrowed, never copied */
+  KVal v;       /* the value, stored here: no second allocation */
+} KEnt;
+
+struct KMap {
+  KEnt *e;
+  long long cap, n, used;
 };
 
 /* ---------- memory ---------- */
@@ -112,14 +118,14 @@ static void kx_fmt_flt(double d, char *out, size_t cap) {
 
 /* ---------- constructors ---------- */
 
-static KVal kx_nil(void) {
+KX_HOT KVal kx_nil(void) {
   KVal v;
   v.t = T_NIL;
   v.u.i = 0;
   return v;
 }
 
-static KVal kx_int(long long i) {
+KX_HOT KVal kx_int(long long i) {
   KVal v;
   v.t = T_INT;
   v.u.i = i;
@@ -133,14 +139,14 @@ static KVal kx_flt(double d) {
   return v;
 }
 
-static KVal kx_bool(int b) {
+KX_HOT KVal kx_bool(int b) {
   KVal v;
   v.t = T_BOOL;
   v.u.i = b ? 1 : 0;
   return v;
 }
 
-static KVal kx_str_cap(char *p, long long n, long long cap) {
+KX_HOT KVal kx_str_cap(char *p, long long n, long long cap) {
   KVal v;
   v.t = T_STR;
   v.u.s.p = p;
@@ -162,11 +168,29 @@ static KVal kx_strn(const char *p, long long n) {
 
 static KVal kx_str(const char *p) { return kx_strn(p, (long long)strlen(p)); }
 
+/* A string that points at bytes it does not own. Kyre only ever changes a
+ * string by adding to its end, so a part of an older string stays correct for
+ * as long as the program runs. cap 0 says "do not write here": adding to this
+ * string copies it first. Text literals and split parts are made this way, so
+ * neither costs an allocation. */
+KX_HOT KVal kx_str_view(char *p, long long n) {
+  KVal v;
+  v.t = T_STR;
+  v.u.s.p = p;
+  v.u.s.n = n;
+  v.u.s.cap = 0;
+  return v;
+}
+
+/* KX_LIT("text") -- a literal that costs nothing at run time. */
+#define KX_LIT(s) kx_str_view((char *)(s), (long long)(sizeof(s) - 1))
+
 static KStr kx_str_of_val(KVal v);
 
 static KVal kx_str_val(KVal v) {
+  if (v.t == T_STR) return v; /* may point at text it does not own: do not write */
   KStr s = kx_str_of_val(v);
-  return kx_str_take(s.p, s.n);
+  return kx_str_cap(s.p, s.n, s.n + 1);
 }
 
 /* Add b to the end of a. If a still owns spare space it grows in place, so
@@ -188,6 +212,61 @@ static KVal kx_str_cat(KVal a, KVal b) {
   memcpy(p + a.u.s.n, b.u.s.p, (size_t)b.u.s.n);
   p[need] = 0;
   return kx_str_cap(p, need, cap);
+}
+
+/* The two-part case of kx_app, written out: no varargs, so the call itself is
+ * cheap. "t += word + \" \"" becomes one grow and two copies. */
+static KVal kx_app2(KVal d, KVal a, KVal b) {
+  if (d.t != T_STR) kx_die(0, "cannot add these two values");
+  KStr x = kx_str_of_val(a);
+  KStr y = kx_str_of_val(b);
+  long long need = d.u.s.n + x.n + y.n;
+  char *p;
+  long long cap = d.u.s.cap;
+  if (cap < need + 1) {
+    cap = d.u.s.n * 2 + 16;
+    if (cap < need + 1) cap = need + 1;
+    p = (char *)kx_alloc((size_t)cap);
+    memcpy(p, d.u.s.p, (size_t)d.u.s.n);
+  } else {
+    p = d.u.s.p;
+  }
+  memcpy(p + d.u.s.n, x.p, (size_t)x.n);
+  memcpy(p + d.u.s.n + x.n, y.p, (size_t)y.n);
+  p[need] = 0;
+  return kx_str_cap(p, need, cap);
+}
+
+/* s = kx_app(s, n, a, b, ...) adds several values to the end of s with one
+ * grow and one copy each. "t += word + \" \"" costs no temporary string. */
+static KVal kx_app(KVal dst, long long n, ...) {
+  if (dst.t != T_STR) kx_die(0, "cannot add these two values");
+  va_list ap;
+  long long total = dst.u.s.n;
+  va_start(ap, n);
+  for (long long i = 0; i < n; i++) total += kx_str_of_val(va_arg(ap, KVal)).n;
+  va_end(ap);
+  char *p;
+  long long cap;
+  if (dst.u.s.cap >= total + 1) {
+    p = dst.u.s.p;
+    cap = dst.u.s.cap;
+  } else {
+    cap = dst.u.s.n * 2 + 16;
+    if (cap < total + 1) cap = total + 1;
+    p = (char *)kx_alloc((size_t)cap);
+    memcpy(p, dst.u.s.p, (size_t)dst.u.s.n);
+  }
+  long long w = dst.u.s.n;
+  va_start(ap, n);
+  for (long long i = 0; i < n; i++) {
+    KStr s = kx_str_of_val(va_arg(ap, KVal));
+    memcpy(p + w, s.p, (size_t)s.n);
+    w += s.n;
+  }
+  va_end(ap);
+  p[w] = 0;
+  return kx_str_cap(p, w, cap);
 }
 
 static KStr kx_str_of_val(KVal v) {
@@ -273,30 +352,98 @@ static void kx_list_set(KList *l, long long i, KVal v, long long line) {
 
 static KVal kx_str_index(KVal s, long long i, long long line) {
   i = kx_norm_index(i, s.u.s.n, line, "string");
-  return kx_strn(s.u.s.p + i, 1);
+  return kx_str_view(s.u.s.p + i, 1);
 }
 
 /* ---------- maps ---------- */
 
-static uint64_t kx_hash(const char *p, long long n) {
-  uint64_t h = 1469598103934665603ULL;
-  for (long long i = 0; i < n; i++) {
-    h ^= (unsigned char)p[i];
-    h *= 1099511628211ULL;
+/* One pass gives the key a hash and its first eight bytes. Eight bytes at a
+ * time, one multiply each, then a final mix. The hash is never 0 or 1: those
+ * two numbers are kept for "this slot is empty" and "this slot was used". */
+static void kx_hash_w(const char *p, long long n, uint64_t *hout, uint64_t *wout) {
+  uint64_t h = 0x9E3779B97F4A7C15ULL ^ (uint64_t)n;
+  uint64_t w = 0;
+  if (n >= 8) {
+    memcpy(&w, p, 8);
+    while (n >= 8) {
+      uint64_t x;
+      memcpy(&x, p, 8);
+      h = (h ^ x) * 0xff51afd7ed558ccdULL;
+      h ^= h >> 29;
+      p += 8;
+      n -= 8;
+    }
+    if (n > 0) {
+      uint64_t x = 0;
+      memcpy(&x, p, (size_t)n);
+      h = (h ^ x) * 0xff51afd7ed558ccdULL;
+    }
+  } else {
+    for (long long i = 0; i < n; i++) w |= (uint64_t)(unsigned char)p[i] << (8 * i);
+    h = (h ^ w) * 0xff51afd7ed558ccdULL;
   }
-  return h;
+  h ^= h >> 32;
+  h *= 0xC4CEB9FE1A85EC53ULL;
+  h ^= h >> 29;
+  if (h < 2) h += 2;
+  *hout = h;
+  *wout = w;
+}
+
+/* has(k) and m[k] and m[k] = x ask for the same key one after another. Keep
+ * the last (bytes, length) with its hash and first bytes, so a word is hashed
+ * once, not three times. Bytes already inside a string never change, so the
+ * cache stays right. */
+static const char *kx_hp = 0;
+static long long kx_hn = -1;
+static uint64_t kx_hh = 0, kx_hw = 0;
+
+KX_HOT void kx_hash_key(const char *p, long long n, uint64_t *h, uint64_t *w) {
+  if (p == kx_hp && n == kx_hn) {
+    *h = kx_hh;
+    *w = kx_hw;
+    return;
+  }
+  kx_hash_w(p, n, h, w);
+  kx_hp = p;
+  kx_hn = n;
+  kx_hh = *h;
+  kx_hw = *w;
+}
+
+static void kx_map_blank(KMap *m) {
+  for (long long i = 0; i < m->cap; i++) {
+    m->e[i].h = 0;
+    m->e[i].kn = 0;
+    m->e[i].k8 = 0;
+    m->e[i].k = 0;
+    m->e[i].v = kx_nil();
+  }
+}
+
+/* Same bytes? Read eight at a time. Keys are a few bytes long, so a call
+ * into memcmp costs more than the compare itself. */
+static int kx_key_eq(const char *a, const char *b, long long n) {
+  while (n >= 8) {
+    uint64_t x, y;
+    memcpy(&x, a, 8);
+    memcpy(&y, b, 8);
+    if (x != y) return 0;
+    a += 8;
+    b += 8;
+    n -= 8;
+  }
+  while (n-- > 0) {
+    if (*a++ != *b++) return 0;
+  }
+  return 1;
 }
 
 static KMap *kx_map_new(void) {
   KMap *m = (KMap *)kx_alloc(sizeof(KMap));
   m->cap = 16;
   m->e = (KEnt *)kx_alloc(sizeof(KEnt) * (size_t)m->cap);
-  for (long long i = 0; i < m->cap; i++) {
-    m->e[i].state = 0;
-    m->e[i].k = 0;
-    m->e[i].kn = 0;
-    m->e[i].v = 0;
-  }
+  kx_map_blank(m);
   m->n = 0;
   m->used = 0;
   return m;
@@ -309,53 +456,64 @@ static KVal kx_map_val(KMap *m) {
   return v;
 }
 
-static KStr kx_key_str(KVal k) {
+KX_HOT KStr kx_key_str(KVal k) {
   if (k.t == T_STR) return k.u.s;
   return kx_str_of_val(k);
 }
 
 static void kx_map_grow(KMap *m, long long want);
 
-static KEnt *kx_map_slot(KMap *m, KStr key, uint64_t h) {
+/* The last slot found, so that has(k) then m[k] then m[k] = x, which ask for
+ * the same key with the same hash, do the walk once instead of three times.
+ * A new table (other size) or another key drops the memory at once. */
+static KMap *kx_lmap = 0;
+static long long kx_lcap = -1, kx_li = 0;
+static uint64_t kx_lh = 0;
+
+KX_HOT KEnt *kx_map_slot(KMap *m, const char *p, long long n, uint64_t h, uint64_t w) {
+  if (m == kx_lmap && m->cap == kx_lcap && h == kx_lh) {
+    KEnt *e = &m->e[kx_li];
+    if (e->h == h && e->kn == n && (n <= 8 ? e->k8 == w : kx_key_eq(e->k, p, n))) return e;
+  }
   long long mask = m->cap - 1;
   long long i = (long long)(h & (uint64_t)mask);
-  KEnt *tomb = 0;
+  long long tomb = -1;
   for (;;) {
     KEnt *e = &m->e[i];
-    if (e->state == 0) return tomb ? tomb : e;
-    if (e->state == 2) {
-      if (!tomb) tomb = e;
-    } else if (e->kn == key.n && memcmp(e->k, key.p, (size_t)key.n) == 0) {
-      return e;
+    uint64_t eh = e->h;
+    if (eh == h) {
+      if (e->kn == n && (n <= 8 ? e->k8 == w : kx_key_eq(e->k, p, n))) {
+        kx_lmap = m; kx_lcap = m->cap; kx_li = i; kx_lh = h;
+        return e;
+      }
+    } else if (eh == 0) {
+      long long pick = tomb >= 0 ? tomb : i;
+      kx_lmap = m; kx_lcap = m->cap; kx_li = pick; kx_lh = h;
+      return &m->e[pick];
+    } else if (eh == 1) {
+      if (tomb < 0) tomb = i;
     }
     i = (i + 1) & mask;
   }
 }
 
-static void kx_map_set(KMap *m, KVal key, KVal v) {
+KX_HOT void kx_map_set(KMap *m, KVal key, KVal v) {
   KStr k = kx_key_str(key);
-  uint64_t h = kx_hash(k.p, k.n);
-  KEnt *e = kx_map_slot(m, k, h);
-  if (e->state == 0) {
-    e->state = 1;
+  uint64_t h, w;
+  kx_hash_key(k.p, k.n, &h, &w);
+  KEnt *e = kx_map_slot(m, k.p, k.n, h, w);
+  if (e->h != h) {
+    if (e->h == 0) m->used++;
+    e->h = h;
     e->kn = k.n;
-    e->k = (char *)kx_alloc((size_t)k.n + 1);
-    memcpy(e->k, k.p, (size_t)k.n);
-    e->k[k.n] = 0;
-    e->v = (KVal *)kx_alloc(sizeof(KVal));
-    m->n++;
-    m->used++;
-  } else if (e->state == 2) {
-    e->state = 1;
-    e->kn = k.n;
-    e->k = (char *)kx_alloc((size_t)k.n + 1);
-    memcpy(e->k, k.p, (size_t)k.n);
-    e->k[k.n] = 0;
-    e->v = (KVal *)kx_alloc(sizeof(KVal));
+    e->k8 = w;
+    e->k = k.p; /* the key's own bytes, not a copy of them */
     m->n++;
   }
-  *e->v = v;
-  if (m->used * 4 >= m->cap * 3) kx_map_grow(m, m->cap * 2);
+  e->v = v;
+  /* grow at half full: short probes, and 9 keys still fit one cache line of
+   * probes instead of walking a crowded table */
+  if (m->used * 2 >= m->cap) kx_map_grow(m, m->cap * 2);
 }
 
 static void kx_map_grow(KMap *m, long long want) {
@@ -363,53 +521,53 @@ static void kx_map_grow(KMap *m, long long want) {
   long long oldcap = m->cap;
   while (m->cap < want) m->cap *= 2;
   m->e = (KEnt *)kx_alloc(sizeof(KEnt) * (size_t)m->cap);
-  for (long long i = 0; i < m->cap; i++) {
-    m->e[i].state = 0;
-    m->e[i].k = 0;
-    m->e[i].kn = 0;
-    m->e[i].v = 0;
-  }
-  long long n = m->n;
+  kx_map_blank(m);
   m->n = 0;
   m->used = 0;
   for (long long i = 0; i < oldcap; i++) {
-    if (old[i].state == 1) {
-      KEnt *e = kx_map_slot(m, (KStr){old[i].k, old[i].kn}, kx_hash(old[i].k, old[i].kn));
-      e->state = 1;
+    if (old[i].h > 1) {
+      KEnt *e = kx_map_slot(m, old[i].k, old[i].kn, old[i].h, old[i].k8);
+      e->h = old[i].h;
       e->k = old[i].k;
       e->kn = old[i].kn;
+      e->k8 = old[i].k8;
       e->v = old[i].v;
       m->n++;
       m->used++;
     }
   }
-  (void)n;
   free(old);
 }
 
-static KVal kx_map_get(KMap *m, KVal key) {
+KX_HOT KVal kx_map_get(KMap *m, KVal key) {
   KStr k = kx_key_str(key);
-  KEnt *e = kx_map_slot(m, k, kx_hash(k.p, k.n));
-  if (e->state == 1) return *e->v;
+  uint64_t h, w;
+  kx_hash_key(k.p, k.n, &h, &w);
+  KEnt *e = kx_map_slot(m, k.p, k.n, h, w);
+  if (e->h == h) return e->v;
   return kx_nil();
 }
 
-static int kx_map_has(KMap *m, KVal key) {
+KX_HOT int kx_map_has(KMap *m, KVal key) {
   KStr k = kx_key_str(key);
-  KEnt *e = kx_map_slot(m, k, kx_hash(k.p, k.n));
-  return e->state == 1;
+  uint64_t h, w;
+  kx_hash_key(k.p, k.n, &h, &w);
+  KEnt *e = kx_map_slot(m, k.p, k.n, h, w);
+  return e->h == h;
 }
 
 static void kx_map_del(KMap *m, KVal key) {
   KStr k = kx_key_str(key);
-  KEnt *e = kx_map_slot(m, k, kx_hash(k.p, k.n));
-  if (e->state == 1) {
-    e->state = 2;
+  uint64_t h, w;
+  kx_hash_key(k.p, k.n, &h, &w);
+  KEnt *e = kx_map_slot(m, k.p, k.n, h, w);
+  if (e->h == h) {
+    e->h = 1;
     m->n--;
   }
 }
 
-static int kx_cmp_val(KVal a, KVal b);
+KX_HOT int kx_cmp_val(KVal a, KVal b);
 
 static int kx_cmp_qsort(const void *pa, const void *pb) {
   return kx_cmp_val(*(const KVal *)pa, *(const KVal *)pb);
@@ -418,7 +576,7 @@ static int kx_cmp_qsort(const void *pa, const void *pb) {
 static KVal kx_map_keys(KMap *m) {
   KList *l = kx_list_new();
   for (long long i = 0; i < m->cap; i++) {
-    if (m->e[i].state == 1) kx_list_push(l, kx_strn(m->e[i].k, m->e[i].kn));
+    if (m->e[i].h > 1) kx_list_push(l, kx_str_view(m->e[i].k, m->e[i].kn));
   }
   qsort(l->a, (size_t)l->n, sizeof(KVal), kx_cmp_qsort);
   return kx_list_val(l);
@@ -427,7 +585,7 @@ static KVal kx_map_keys(KMap *m) {
 static KVal kx_map_vals(KMap *m) {
   KList *l = kx_list_new();
   for (long long i = 0; i < m->cap; i++) {
-    if (m->e[i].state == 1) kx_list_push(l, *m->e[i].v);
+    if (m->e[i].h > 1) kx_list_push(l, m->e[i].v);
   }
   qsort(l->a, (size_t)l->n, sizeof(KVal), kx_cmp_qsort);
   return kx_list_val(l);
@@ -435,7 +593,7 @@ static KVal kx_map_vals(KMap *m) {
 
 /* ---------- compare ---------- */
 
-static int kx_rank(KVal v) {
+KX_HOT int kx_rank(KVal v) {
   switch (v.t) {
   case T_NIL: return 0;
   case T_BOOL:
@@ -448,8 +606,8 @@ static int kx_rank(KVal v) {
   return 4;
 }
 
-static int kx_num(KVal v) { return v.t == T_INT || v.t == T_FLT || v.t == T_BOOL; }
-static double kx_as_dbl(KVal v) { return v.t == T_FLT ? v.u.d : (double)v.u.i; }
+KX_HOT int kx_num(KVal v) { return v.t == T_INT || v.t == T_FLT || v.t == T_BOOL; }
+KX_HOT double kx_as_dbl(KVal v) { return v.t == T_FLT ? v.u.d : (double)v.u.i; }
 
 static int kx_cmp_val(KVal a, KVal b) {
   int ra = kx_rank(a), rb = kx_rank(b);
@@ -479,7 +637,7 @@ static long long kx_le(KVal a, KVal b) { return kx_cmp_val(a, b) <= 0; }
 static long long kx_gt(KVal a, KVal b) { return kx_cmp_val(a, b) > 0; }
 static long long kx_ge(KVal a, KVal b) { return kx_cmp_val(a, b) >= 0; }
 
-static long long kx_truth(KVal v) {
+KX_HOT long long kx_truth(KVal v) {
   switch (v.t) {
   case T_NIL: return 0;
   case T_BOOL:
@@ -494,7 +652,7 @@ static long long kx_truth(KVal v) {
 
 /* ---------- arithmetic ---------- */
 
-static KVal kx_add(KVal a, KVal b, long long line) {
+KX_HOT KVal kx_add(KVal a, KVal b, long long line) {
   if (a.t == T_INT && b.t == T_INT) return kx_int(a.u.i + b.u.i);
   if (kx_num(a) && kx_num(b)) {
     if (a.t == T_FLT || b.t == T_FLT) return kx_flt(kx_as_dbl(a) + kx_as_dbl(b));
@@ -606,7 +764,7 @@ static double kx_as_flt(KVal v, long long line) {
 
 /* ---------- builtins ---------- */
 
-static KVal kx_len(KVal v) {
+KX_HOT KVal kx_len(KVal v) {
   switch (v.t) {
   case T_STR: return kx_int(v.u.s.n);
   case T_LIST: return kx_int(v.u.l->n);
@@ -623,10 +781,63 @@ static KVal kx_slice(KVal v, long long a, long long b, long long line) {
   if (a < 0) a = 0;
   if (b > n) b = n;
   if (a > b) a = b;
-  if (v.t == T_STR) return kx_strn(v.u.s.p + a, b - a);
+  if (v.t == T_STR) return kx_str_view(v.u.s.p + a, b - a);
   KList *l = kx_list_new();
   for (long long i = a; i < b; i++) kx_list_push(l, v.u.l->a[i]);
   return kx_list_val(l);
+}
+
+/* for x in split(s) walks the string and hands out views, so nothing is
+ * copied and no list is made. kx_split() below still exists for code that
+ * keeps the whole list. */
+typedef struct {
+  const char *p;
+  long long n;
+  long long i;
+  const char *sep;
+  long long seplen;
+} KSplit;
+
+static int kx_sp(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+static KSplit kx_split_iter(KVal s, KVal sep, long long line) {
+  KSplit it;
+  if (s.t != T_STR) kx_die(line, "split needs a string");
+  it.p = s.u.s.p;
+  it.n = s.u.s.n;
+  it.i = 0;
+  if (sep.t == T_STR) {
+    it.sep = sep.u.s.p;
+    it.seplen = sep.u.s.n;
+  } else {
+    it.sep = 0;
+    it.seplen = 0;
+  }
+  return it;
+}
+
+static int kx_split_next(KSplit *it, KVal *out) {
+  if (it->seplen == 0) {
+    while (it->i < it->n && kx_sp(it->p[it->i])) it->i++;
+    if (it->i >= it->n) return 0;
+    long long j = it->i;
+    while (j < it->n && !kx_sp(it->p[j])) j++;
+    *out = kx_str_view((char *)it->p + it->i, j - it->i);
+    it->i = j;
+    return 1;
+  }
+  if (it->i > it->n) return 0;
+  long long i = it->i, start = it->i;
+  while (i + it->seplen <= it->n &&
+         memcmp(it->p + i, it->sep, (size_t)it->seplen) != 0) i++;
+  if (i + it->seplen <= it->n) {
+    *out = kx_str_view((char *)it->p + start, i - start);
+    it->i = i + it->seplen;
+    return 1;
+  }
+  *out = kx_str_view((char *)it->p + start, it->n - start);
+  it->i = it->n + 1;
+  return 1;
 }
 
 static KVal kx_split(KVal s, KVal sep, long long line) {
@@ -640,7 +851,7 @@ static KVal kx_split(KVal s, KVal sep, long long line) {
       if (i >= s.u.s.n) break;
       long long j = i;
       while (j < s.u.s.n && !(s.u.s.p[j] == ' ' || s.u.s.p[j] == '\t' || s.u.s.p[j] == '\n' || s.u.s.p[j] == '\r')) j++;
-      kx_list_push(l, kx_strn(s.u.s.p + i, j - i));
+      kx_list_push(l, kx_str_view(s.u.s.p + i, j - i));
       i = j;
     }
     return kx_list_val(l);
@@ -648,14 +859,14 @@ static KVal kx_split(KVal s, KVal sep, long long line) {
   long long start = 0;
   for (long long i = 0; i + sep.u.s.n <= s.u.s.n;) {
     if (memcmp(s.u.s.p + i, sep.u.s.p, (size_t)sep.u.s.n) == 0) {
-      kx_list_push(l, kx_strn(s.u.s.p + start, i - start));
+      kx_list_push(l, kx_str_view(s.u.s.p + start, i - start));
       i += sep.u.s.n;
       start = i;
     } else {
       i++;
     }
   }
-  kx_list_push(l, kx_strn(s.u.s.p + start, s.u.s.n - start));
+  kx_list_push(l, kx_str_view(s.u.s.p + start, s.u.s.n - start));
   return kx_list_val(l);
 }
 
@@ -701,14 +912,14 @@ static KVal kx_lower(KVal s, long long line) {
   return kx_str_take(p, s.u.s.n);
 }
 
-static int kx_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+static int kx_space(char c) { return kx_sp(c); }
 
 static KVal kx_trim(KVal s, long long line) {
   if (s.t != T_STR) kx_die(line, "trim needs a string");
   long long a = 0, b = s.u.s.n;
   while (a < b && kx_space(s.u.s.p[a])) a++;
   while (b > a && kx_space(s.u.s.p[b - 1])) b--;
-  return kx_strn(s.u.s.p + a, b - a);
+  return kx_str_view(s.u.s.p + a, b - a);
 }
 
 static KVal kx_contains(KVal container, KVal item, long long line) {
@@ -930,7 +1141,7 @@ static KVal kx_concat(long long n, ...) {
 
 /* ---------- indexing ---------- */
 
-static KVal kx_index(KVal o, KVal i, long long line) {
+KX_HOT KVal kx_index(KVal o, KVal i, long long line) {
   if (o.t == T_LIST) {
     return kx_list_get(o.u.l, kx_as_int(i, line), line);
   }
@@ -944,7 +1155,7 @@ static KVal kx_index(KVal o, KVal i, long long line) {
   return kx_nil();
 }
 
-static void kx_index_set(KVal o, KVal i, KVal v, long long line) {
+KX_HOT void kx_index_set(KVal o, KVal i, KVal v, long long line) {
   if (o.t == T_LIST) {
     kx_list_set(o.u.l, kx_as_int(i, line), v, line);
     return;
@@ -1036,7 +1247,7 @@ static long long kx_ipow_i(long long a, long long e, long long line) {
   return r;
 }
 
-static long long kx_len_i(KVal v, long long line) {
+KX_HOT long long kx_len_i(KVal v, long long line) {
   switch (v.t) {
   case T_STR: return v.u.s.n;
   case T_LIST: return v.u.l->n;
@@ -1109,6 +1320,31 @@ static KVal kx_del(KVal m, KVal k, long long line) {
   kx_map_del(m.u.m, k);
   return m;
 }
+
+/* ---------- program arguments ---------- */
+
+static int kx_argn = 0;
+static char **kx_argp = 0;
+static KVal kx_arglist;
+static int kx_argready = 0;
+
+static void kx_args_init(int argc, char **argv) {
+  kx_argn = argc > 0 ? argc - 1 : 0;
+  kx_argp = argv + (argc > 0 ? 1 : 0);
+}
+
+/* argv() -- the words given after the program name, as a list of strings. */
+static KVal kx_argv_list(void) {
+  if (!kx_argready) {
+    KList *l = kx_list_new();
+    for (int i = 0; i < kx_argn; i++) kx_list_push(l, kx_str(kx_argp[i]));
+    kx_arglist = kx_list_val(l);
+    kx_argready = 1;
+  }
+  return kx_arglist;
+}
+
+static long long kx_argc_val(void) { return (long long)kx_argn; }
 
 /* ---------- input ---------- */
 

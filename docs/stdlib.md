@@ -16,6 +16,8 @@ there. The second layer is a file, `lib/std.kyre`, and you load it with
 | `num(x)` | float | reads text as a float |
 | `type(x)` | string | `int`, `float`, `bool`, `string`, `list`, `map`, `nil` |
 | `ms()` | float | milliseconds since the program started |
+| `argv()` | list | the words given after the program name |
+| `argc()` | int | how many words `argv()` holds |
 | `split(s)` | list | cuts on runs of spaces |
 | `split(s, sep)` | list | cuts on `sep` |
 | `join(l, sep)` | string | joins the items with `sep` |

@@ -4,7 +4,7 @@ A small, fast programming language built for code written by AI.
 
 By **Hudson Dukette**.
 
-Docs: https://kyre-docs-pmeatg.freebuff.site
+Version 0.4.0. Docs: https://kyre-docs-pmeatg.freebuff.site
 
 Kyre aims at three things:
 
@@ -34,7 +34,9 @@ Run the benchmarks:
 python3 bench/run.py
 ```
 
-You need Python 3.8+ and a C compiler (`cc`, `gcc` or `clang`). Nothing else.
+You need Python 3.8+ and a C compiler (`clang`, `gcc` or `cc`). Nothing else.
+Kyre uses `clang` when it is installed, because it builds the sieve 37 % faster
+than gcc; set `CC` to pick one yourself.
 
 ## A first program
 
@@ -60,14 +62,23 @@ as a short name for `kyre`.
 
 ## Measured numbers
 
-Measured on 2026-12-14, best of 5 runs, each program timing its own work.
+`python3 bench/run.py`, measured on 2026-12-14 with clang 18.1.3 and rustc
+1.100.1. The script keeps the best of 5 runs and each program times its own
+work. Kyre is built with `-O3 -march=native -fwrapv`, Rust with `-C
+opt-level=3 -C target-cpu=native`.
 
 | task | Kyre | Python | Rust | Kyre vs Python | Kyre vs Rust |
 |---|---|---|---|---|---|
-| loop, 5M hash rounds | 18.3 ms | 419.0 ms | 19.0 ms | 22.9x faster | about level |
-| fib(30) | 1.39 ms | 91.3 ms | 2.03 ms | 65.8x faster | 1.46x faster |
-| sieve to 1,000,000 | 177.5 ms | 5405 ms | 125.6 ms | 30.4x faster | 1.41x slower |
-| word count | 0.327 ms | 0.298 ms | 0.058 ms | 1.1x slower | 5.64x slower |
+| loop, 5M hash rounds | 18.1 ms | 273.1 ms | 16.1 ms | 15.1x faster | 1.13x slower |
+| fib(30) | 1.78 ms | 71.6 ms | 1.78 ms | 40.3x faster | level |
+| sieve to 1,000,000 | 92.6 ms | 3301 ms | 95.9 ms | 35.6x faster | 1.04x faster |
+| word count | 0.062 ms | 0.309 ms | 0.051 ms | 5.0x faster | 1.22x slower |
+
+Word counting was 4.80x slower than Rust before this round and is 1.22x slower
+now. The sieve was 1.80x slower and is slightly faster than Rust. `fib` got
+slower with clang (1.25 ms with gcc); `CC=cc kyre file.kyre` gives the old
+number back. Full tables, the gcc column and the commands are in
+[docs/compare.md](docs/compare.md).
 
 Source size for the same four tasks: Kyre 777 characters, Python 1153
 characters. That is **32.6 % shorter**.
@@ -75,29 +86,41 @@ characters. That is **32.6 % shorter**.
 The 30 % rule holds on three of the four tasks and once as a whole. Word
 counting is the weak spot, and it is written down here on purpose.
 
-Cold build time, `kyre build` against `rustc`, best of 5: Kyre 669.7 / 601.3 /
-585.4 / 1226.5 ms, Rust 256.3 / 152.8 / 101.2 / 668.6 ms. Kyre compiles slower
-because it writes C first.
+Cold build time, `kyre build` against `rustc`, best of 5: Kyre 368.7 / 287.7 /
+324.5 / 616.5 ms with clang (259.6 / 275.4 / 239.4 / 559.1 with gcc), Rust
+129.6 / 67.4 / 58.9 / 264.9 ms. Kyre compiles slower because it writes C first.
 
 ## In this repo
 
 | path | what it is |
 |---|---|
 | `kyre`, `duk` | the commands (`duk` is the old short name, same compiler) |
-| `kyre.py` | the whole compiler: 1,716 lines |
-| `rt/kyrert.h` | the C runtime every program uses: 1,131 lines |
+| `kyre.py` | the whole compiler: 1,812 lines |
+| `rt/kyrert.h` | the C runtime every program uses: 1,367 lines |
 | `lib/std.kyre` | the standard library, written in Kyre |
 | `docs/` | the manual: install, first program, syntax, library, comparison |
 | `bench/` | the same four tasks in Kyre, Python and Rust, and `run.py` |
-| `tests/` | 118 tests, run with `kyre test` |
+| `tests/` | 128 tests, run with `kyre test` |
+
+## New in 0.4.0
+
+- A new map and string runtime: views instead of copies, keys that are not
+  copied, the hash kept in the slot, and short keys compared with one load.
+  Word counting went from 4.80x slower than Rust to 1.22x.
+- `for w in split(t)` walks the text and hands out views, with no list built.
+- clang is the default C backend when it is installed; it builds the sieve 37 %
+  faster than gcc.
+- `argv()` and `argc()`: a program can read the words given after its name.
+
+```
+p "args:", argv()
+```
 
 ## Roadmap
 
-1. A faster map and string runtime, to close the word-count gap.
-2. Closures, so `sort` can take a compare function.
-3. Memory is never freed today: add an arena or a collector.
-4. Try clang as the C backend, to match Rust on the sieve.
-5. Program arguments.
+1. Closures, so `sort` can take a compare function.
+2. Memory is never freed today: add an arena or a collector.
+3. Faster `fib` under clang, by giving the compiler a cheaper integer path.
 
 ## License
 

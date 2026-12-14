@@ -67,6 +67,13 @@ CASES = [
     ("string_join_list", 'p join(["a", "b", "c"], "-")\n', "a-b-c\n"),
     ("string_escapes", 'p "tab\\there"\np "line"\n', "tab\there\nline\n"),
     ("string_in", 'p "ell" in "hello", "z" in "hello"\n', "true false\n"),
+    ("literal_kept", 's = "ab"\nt = s\ns += "cd"\np s, t\n', "abcd ab\n"),
+    ("slice_of_literal", 'p "hello"[1..3], "hello"\n', "el hello\n"),
+    ("split_kept", 't = "a b"\nw = split(t)\nt += " c"\np w, t\n', '["a", "b"] a b c\n'),
+    ("map_key_changed", 'm = {}\ns = "ab"\nm[s] = 1\ns += "cd"\nm[s] = 2\np m, m["ab"]\n',
+     '{ab: 1, abcd: 2} 1\n'),
+    ("map_many_strings", 'm = {}\nfor i in 0..200\n  m["k{i}"] = i\np len(m), m["k199"], m["k0"]\n',
+     "200 199 0\n"),
 
     # -- lists
     ("list_print", "p [1, 2, 3]\n", "[1, 2, 3]\n"),
@@ -206,13 +213,21 @@ RUN_CASES = [
     ("run_not_a_list", "p len(5)\n", "", 1),
 ]
 
+ARG_CASES = [
+    ("args_none", "p argv(), len(argv())\n", [], "[] 0\n"),
+    ("args_some", "p argv()\n", ["a", "b c"], '["a", "b c"]\n'),
+    ("args_count", "p argc(), len(argv())\n", ["x"], "1 1\n"),
+    ("args_join", "p join(argv(), \"-\")\n", ["1", "2", "3"], "1-2-3\n"),
+    ("args_as_int", "p int(argv()[0]) * 2\n", ["21"], "42\n"),
+]
 
-def run_one(src, name, tmpdir):
+
+def run_one(src, name, tmpdir, args=()):
     path = os.path.join(tmpdir, name + ".kyre")
     with open(path, "w") as fh:
         fh.write(src)
     binary = kyrec.build(path)
-    res = subprocess.run([binary], capture_output=True, text=True, timeout=30)
+    res = subprocess.run([binary] + list(args), capture_output=True, text=True, timeout=30)
     return res
 
 
@@ -296,6 +311,22 @@ def main():
                 fails.append((name, "should have stopped with an error"))
             elif "line %d" % line not in res.stderr:
                 fails.append((name, "error does not name line %d: %s" % (line, res.stderr.strip())))
+
+    for name, src, args, want in ARG_CASES:
+        total += 1
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                res = run_one(src, name, td, args)
+            except kyrec.KyreError as e:
+                fails.append((name, "compile error: " + e.render()))
+                continue
+            except Exception as e:  # noqa: BLE001
+                fails.append((name, "crashed: %r" % (e,)))
+                continue
+            if res.stdout != want:
+                fails.append((name, "want %r, got %r" % (want, res.stdout)))
+            elif res.returncode != 0:
+                fails.append((name, "exit %d: %s" % (res.returncode, res.stderr)))
 
     for name, why in fails:
         print("FAIL %-28s %s" % (name, why))

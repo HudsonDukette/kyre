@@ -15,16 +15,30 @@
 
 import hashlib
 import os
+import shutil
 import sys
 import subprocess
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RT_DIR = os.path.join(HERE, "rt")
 LIB_DIR = os.path.join(HERE, "lib")
 CACHE_ROOT = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "kyre")
 
-CC = os.environ.get("CC", "cc")
+def pick_cc():
+    """The C compiler to use. CC wins, then the faster default of the two."""
+    want = os.environ.get("CC")
+    if want:
+        return want
+    for name in CC_ORDER:
+        if shutil.which(name):
+            return name
+    return "cc"
+
+
+# The sieve benchmark decided this order: see docs/compare.md.
+CC_ORDER = ["clang", "cc"]
+CC = pick_cc()
 # -O3 with the CPU tuning of the build machine, the same treatment Rust gets
 # below. -fwrapv keeps whole numbers wrapping instead of undefined on overflow.
 CFLAGS = ["-O3", "-march=native", "-fwrapv", "-std=gnu11", "-w"]
@@ -252,6 +266,7 @@ BUILTIN_NAMES = {
     "type", "ms", "split", "join", "upper", "lower", "trim", "sort",
     "reverse", "push", "pop", "keys", "vals", "has", "del", "sum",
     "min", "max", "abs", "sqrt", "floor", "ceil", "list", "map", "input",
+    "argv", "args", "argc",
 }
 
 
@@ -725,6 +740,7 @@ BUILTIN_RET = {
     "sum": DYN, "min": DYN, "max": DYN, "abs": DYN,
     "sqrt": FLT, "floor": INT, "ceil": INT,
     "list": DYN, "map": DYN, "input": DYN, "in": INT,
+    "argv": DYN, "args": DYN, "argc": INT,
 }
 
 
@@ -955,6 +971,39 @@ class Checker:
 
 # ---------------------------------------------------------------- codegen
 
+def concat_spine(e):
+    """The parts of "a + b + c", walking the left side only, so the meaning
+    stays the same. None unless the leftmost part is sure to be text."""
+    parts = []
+    while e[0] == "bin" and e[1] == "+":
+        parts.append(e[3])
+        e = e[2]
+    parts.append(e)
+    parts.reverse()
+    if len(parts) < 2:
+        return None
+    # Text is sure when it starts the chain ("a" + x + y) or when there are
+    # two parts and the second is text (x + "a"). Any other shape could hold
+    # numbers that must add up first, so it stays as it is.
+    if parts[0][0] == "str":
+        return parts
+    if len(parts) == 2 and parts[1][0] == "str":
+        return parts
+    return None
+
+
+def str_pieces(e):
+    """The parts of "a{x}b" as separate values, so they can be added in one
+    call instead of building the whole piece first."""
+    out = []
+    for p in e[1]:
+        if p[0] == "lit":
+            out.append(("str", [[p], e[2]]))
+        else:
+            out.append(p[1])
+    return out if len(out) > 1 else None
+
+
 def cstr(s):
     out = ['"']
     for ch in s:
@@ -1172,6 +1221,20 @@ class Gen:
             name = tgt[1]
             v = self.vname(name, line)
             lt = self.vtype(name)
+            if op == "+=" and lt not in (INT, FLT, BOOL):
+                # t += a + b joins the parts in one go: no temporary string
+                parts = str_pieces(rhs) if rhs[0] == "str" and len(rhs[1]) > 1 else concat_spine(rhs)
+                if parts is not None:
+                    dyn = []
+                    for p in parts:
+                        c, t = self.gen(p)
+                        dyn.append(self.as_dyn(c, t, line))
+                    if len(dyn) == 2:
+                        self.line("%s = kx_app2(%s, %s, %s);" % (v, v, dyn[0], dyn[1]))
+                    else:
+                        self.line("%s = kx_app(%s, %d, %s);" %
+                                 (v, v, len(dyn), ", ".join(dyn)))
+                    return
             code = self.coerce(cr, tr, lt, line)
             if op == "=":
                 self.line("%s = %s;" % (v, code))
@@ -1217,6 +1280,31 @@ class Gen:
                 self.ind -= 1
                 self.line("}")
                 return
+        # for w in split(t): walk the string and hand out parts. Building the
+        # whole list first costs one value per word for nothing.
+        if it[0] == "call" and it[1] == "split" and len(it[2]) in (1, 2):
+            ca, ta = self.gen(it[2][0])
+            if len(it[2]) == 2:
+                cb, tb = self.gen(it[2][1])
+            else:
+                cb, tb = 'KX_LIT("")', DYN
+            sv, sepv, iv, wv = self.tmp(), self.tmp(), self.tmp(), self.tmp()
+            self.line("{")
+            self.ind += 1
+            self.line("KVal %s = %s;" % (sv, self.as_dyn(ca, ta, line)))
+            self.line("KVal %s = %s;" % (sepv, self.as_dyn(cb, tb, line)))
+            self.line("KSplit %s = kx_split_iter(%s, %s, %d);" % (iv, sv, sepv, line))
+            self.line("KVal %s;" % wv)
+            self.line("while (kx_split_next(&%s, &%s)) {" % (iv, wv))
+            self.ind += 1
+            self.line("%s %s = %s;" % (CTYPE[vt], v, self.coerce(wv, DYN, vt, line)))
+            for st in body:
+                self.gen_stmt(st)
+            self.ind -= 1
+            self.line("}")
+            self.ind -= 1
+            self.line("}")
+            return
         cv, tv = self.gen(it)
         lst = self.tmp()
         ix = self.tmp()
@@ -1247,15 +1335,15 @@ class Gen:
         if k == "str":
             parts = e[1]
             if not parts:
-                return "kx_str(\"\")", DYN
+                return "KX_LIT(\"\")", DYN
             if len(parts) == 1 and parts[0][0] == "lit":
-                return "kx_str(%s)" % cstr(parts[0][1]), DYN
+                return "KX_LIT(%s)" % cstr(parts[0][1]), DYN
             if all(p[0] == "lit" for p in parts):
-                return "kx_str(%s)" % cstr("".join(p[1] for p in parts)), DYN
+                return "KX_LIT(%s)" % cstr("".join(p[1] for p in parts)), DYN
             args = []
             for p in parts:
                 if p[0] == "lit":
-                    args.append("kx_str(%s)" % cstr(p[1]))
+                    args.append("KX_LIT(%s)" % cstr(p[1]))
                 else:
                     c, t = self.gen(p[1])
                     args.append(self.as_dyn(c, t, e[2]))
@@ -1377,9 +1465,15 @@ class Gen:
         if name == "ms":
             need(0)
             return "kx_ms()", FLT
+        if name in ("argv", "args"):
+            need(0)
+            return "kx_argv_list()", DYN
+        if name == "argc":
+            need(0)
+            return "kx_argc_val()", INT
         if name == "split":
             if len(args) == 1:
-                return "kx_split(%s, kx_str(\"\"), %d)" % (d[0], line), DYN
+                return "kx_split(%s, KX_LIT(\"\"), %d)" % (d[0], line), DYN
             need(2)
             return "kx_split(%s, %s, %d)" % (d[0], d[1], line), DYN
         if name == "join":
@@ -1546,8 +1640,9 @@ class Gen:
         self.in_main = True
         self.cur_types = dict(self.ck.gtypes)
         self.cur_fn = None
-        self.line("int main(void) {")
+        self.line("int main(int argc, char **argv) {")
         self.ind += 1
+        self.line("kx_args_init(argc, argv);")
         for s in self.prog.top:
             self.gen_stmt(s)
         self.line("fflush(stdout);")
@@ -1623,7 +1718,8 @@ def build(src_path, out_path=None):
     csrc = compile_file(src_path)
     os.makedirs(CACHE_ROOT, exist_ok=True)
     key = hashlib.sha256(
-        (VERSION + csrc + read_source(os.path.join(RT_DIR, "kyrert.h"))).encode("utf-8")
+        (VERSION + CC + " ".join(CFLAGS) + csrc +
+         read_source(os.path.join(RT_DIR, "kyrert.h"))).encode("utf-8")
     ).hexdigest()[:16]
     work = os.path.join(CACHE_ROOT, key)
     os.makedirs(work, exist_ok=True)
