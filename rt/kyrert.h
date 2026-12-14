@@ -95,9 +95,15 @@ static void *kx_realloc(void *p, size_t n) {
 
 /* ---------- errors ---------- */
 
+/* The file the program came from. The compiler sets this in main. */
+static const char *kx_file = "kyre";
+
 static void kx_die(long long line, const char *fmt, ...) {
   va_list ap;
-  fprintf(stderr, "kyre: runtime error at line %lld: ", line);
+  if (line > 0)
+    fprintf(stderr, "kyre: runtime error at %s line %lld: ", kx_file, line);
+  else
+    fprintf(stderr, "kyre: runtime error in %s: ", kx_file);
   va_start(ap, fmt);
   vfprintf(stderr, fmt, ap);
   va_end(ap);
@@ -673,6 +679,8 @@ KX_HOT long long kx_truth(KVal v) {
 
 /* ---------- arithmetic ---------- */
 
+static const char *kx_kind(KVal v);
+
 KX_HOT KVal kx_add(KVal a, KVal b, long long line) {
   if (a.t == T_INT && b.t == T_INT) return kx_int(a.u.i + b.u.i);
   if (kx_num(a) && kx_num(b)) {
@@ -690,14 +698,14 @@ KX_HOT KVal kx_add(KVal a, KVal b, long long line) {
     for (long long i = 0; i < b.u.l->n; i++) kx_list_push(l, b.u.l->a[i]);
     return kx_list_val(l);
   }
-  kx_die(line, "cannot add these two values");
+  kx_die(line, "cannot add %s and %s", kx_kind(a), kx_kind(b));
   return kx_nil();
 }
 
 static KVal kx_sub(KVal a, KVal b, long long line) {
   if (a.t == T_INT && b.t == T_INT) return kx_int(a.u.i - b.u.i);
   if (kx_num(a) && kx_num(b)) return kx_flt(kx_as_dbl(a) - kx_as_dbl(b));
-  kx_die(line, "cannot subtract these two values");
+  kx_die(line, "cannot subtract %s from %s", kx_kind(b), kx_kind(a));
   return kx_nil();
 }
 
@@ -709,7 +717,7 @@ static KVal kx_mul(KVal a, KVal b, long long line) {
     for (long long i = 0; i < b.u.i; i++) kx_list_push(l, a);
     return kx_list_val(l);
   }
-  kx_die(line, "cannot multiply these two values");
+  kx_die(line, "cannot multiply %s by %s", kx_kind(a), kx_kind(b));
   return kx_nil();
 }
 
@@ -770,10 +778,25 @@ static KVal kx_neg(KVal a, long long line) {
 
 /* ---------- conversions ---------- */
 
+/* A short name for the kind of a value, for error messages. */
+static const char *kx_kind(KVal v) {
+  switch (v.t) {
+  case T_NIL: return "nothing";
+  case T_BOOL: return "true or false";
+  case T_INT: return "a number";
+  case T_FLT: return "a number";
+  case T_STR: return "text";
+  case T_LIST: return "a list";
+  case T_MAP: return "a map";
+  case T_FN: return "a function";
+  }
+  return "a value";
+}
+
 static long long kx_as_int(KVal v, long long line) {
   if (v.t == T_INT || v.t == T_BOOL) return v.u.i;
   if (v.t == T_FLT) return (long long)v.u.d;
-  kx_die(line, "expected a number, got something else");
+  kx_die(line, "needs a number here, got %s", kx_kind(v));
   return 0;
 }
 
@@ -975,6 +998,15 @@ static KVal kx_pop(KVal lst, long long line) {
 }
 
 /* ---------- functions as values ---------- */
+
+/* A program function used as a value: the same pointer every time, so a
+   repeated use costs nothing. */
+KX_HOT KVal kx_fn_ref(KFn *f) {
+  KVal v;
+  v.t = T_FN;
+  v.u.f = f;
+  return v;
+}
 
 KX_HOT KVal kx_mkfn_n(KVal (*call)(KFn *, long long, KVal *), long long n, const KVal *env) {
   KFn *f = (KFn *)kx_alloc(sizeof(KFn));

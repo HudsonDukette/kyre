@@ -19,7 +19,7 @@ import shutil
 import sys
 import subprocess
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RT_DIR = os.path.join(HERE, "rt")
 LIB_DIR = os.path.join(HERE, "lib")
@@ -927,6 +927,8 @@ class Checker:
                 return env[e[1]]
             if e[1] in self.gtypes:
                 return self.gtypes[e[1]]
+            if e[1] in self.fns:
+                return DYN      # a function of this program, used as a value
             raise KyreError("unknown name %r" % e[1], e[2], self.prog.main_file)
         if k == "bin":
             ta = self.a_expr(e[2], env, fn)
@@ -1271,6 +1273,7 @@ class Gen:
         self.lams = []          # function values found while writing the code
         self.lam_caps = {}      # name -> place in the values it took along
         self.lam_ctype = {}
+        self.fnrefs = []        # program functions used as a value
         self.bounds = {}        # statement -> lowest values known there
         self.lo = {}            # lowest values known at the statement in hand
 
@@ -1587,7 +1590,15 @@ class Gen:
                     args.append(self.as_dyn(c, t, e[2]))
             return "kx_concat(%d, %s)" % (len(args), ", ".join(args)), DYN
         if k == "name":
-            return self.vname(e[1], e[2]), self.vtype(e[1])
+            n = e[1]
+            # A function of this program used as a value. Its C wrapper is the
+            # same pointer every time, so this costs nothing at run time.
+            if (n in self.ck.fns and n not in self.cur_types
+                    and n not in self.lam_caps and n not in self.ck.gtypes):
+                if n not in self.fnrefs:
+                    self.fnrefs.append(n)
+                return "kx_fn_ref(&k_fn_%s)" % n, DYN
+            return self.vname(n, e[2]), self.vtype(n)
         if k == "lambda":
             return self.gen_lambda(e)
         if k == "bin":
@@ -1854,7 +1865,38 @@ class Gen:
                       for l in self.lams]
             self.out[2:2] = protos + [""]
         self.out.extend(lam_out)
+        self.out.extend(self.gen_fnrefs())
+        if self.fnrefs:
+            heads = []
+            for n in self.fnrefs:
+                heads.append("static KVal u_%s_ref(KFn *self, long long argc, KVal *argv);" % n)
+                heads.append("static KFn k_fn_%s;" % n)
+            self.out[2:2] = heads + [""]
         return "\n".join(self.out) + "\n"
+
+    def gen_fnrefs(self):
+        """For each function of this program used as a value: a C function with
+        the shape a function value has, which calls the real function straight
+        and puts the answer back in a value."""
+        out = []
+        for n in self.fnrefs:
+            f = self.ck.fns[n]
+            rt = self.ck.rsig.get(n) or DYN
+            ps = []
+            for i, (pn, pt) in enumerate(f[2]):
+                t = pt or (self.ck.psig[n][i] if i < len(self.ck.psig[n]) else DYN) or DYN
+                ps.append(self.coerce("argv[%d]" % i, DYN, t, 0))
+            call = "u_%s(%s)" % (n, ", ".join(ps))
+            out.append("")
+            out.append("static KFn k_fn_%s = {u_%s_ref, 0, 0};" % (n, n))
+            out.append("static KVal u_%s_ref(KFn *self, long long argc, KVal *argv) {" % n)
+            out.append("  (void)self;")
+            np = len(f[2])
+            out.append("  if (argc != %d) kx_die(0, \"%s takes %d value%s, you gave %%lld\", argc);"
+                       % (np, n, np, "" if np == 1 else "s"))
+            out.append("  return %s;" % self.as_dyn(call, rt, 0))
+            out.append("}")
+        return out
 
     def gen_lambda(self, e):
         """Make a function value. It keeps copies of the outside values it
@@ -1987,6 +2029,7 @@ class Gen:
         self.cur_fn = None
         self.line("int main(int argc, char **argv) {")
         self.ind += 1
+        self.line("kx_file = %s;" % cstr(os.path.basename(self.prog.main_file)))
         self.line("kx_args_init(argc, argv);")
         for s in self.prog.top:
             self.gen_stmt(s)

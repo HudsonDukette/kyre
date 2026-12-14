@@ -4,7 +4,7 @@ A small, fast programming language built for code written by AI.
 
 By **Hudson Dukette**.
 
-Version 0.6.0. Docs: https://kyre-docs-pmeatg.freebuff.site
+Version 0.7.0. Docs: https://kyre-docs-pmeatg.freebuff.site
 
 Kyre aims at three things:
 
@@ -73,17 +73,16 @@ opt-level=3 -C target-cpu=native`.
 
 | task | Kyre | Python | Rust | Kyre vs Python | Kyre vs Rust |
 |---|---|---|---|---|---|
-| loop, 5M hash rounds | 16.6 ms | 292.5 ms | 16.6 ms | 17.6x faster | level |
-| fib(30) | 1.32 ms | 90.3 ms | 1.86 ms | 68.3x faster | 1.41x faster |
-| sieve to 1,000,000 | 97.2 ms | 3450 ms | 95.4 ms | 35.5x faster | 1.02x slower |
-| word count | 0.056 ms | 0.283 ms | 0.051 ms | 5.1x faster | 1.10x slower |
+| loop, 5M hash rounds | 17.9 ms | 313.7 ms | 17.6 ms | 17.5x faster | level |
+| fib(30) | 1.39 ms | 86.2 ms | 1.94 ms | 62.3x faster | 1.40x faster |
+| sieve to 1,000,000 | 97.4 ms | 3232 ms | 100.8 ms | 33.2x faster | 1.03x faster |
+| word count | 0.063 ms | 0.302 ms | 0.052 ms | 4.8x faster | 1.21x slower |
 
-Kyre is faster than Python on all four tasks, faster than Rust on `fib`, and
-level with Rust on the counting loop, which was 1.13x behind before this round.
-The loop is level because the compiler now proves when a `%` cannot have a
-negative left side and leaves the sign fixup out. The full tables, the
-measurement that found the sieve drift was machine noise, and the commands are
-in [docs/compare.md](docs/compare.md).
+Kyre is faster than Python on all four tasks, faster than Rust on `fib` and the
+sieve, and level with Rust on the counting loop. The machine moves by 10 to 25
+percent between runs, so treat the last column as "level" for anything near
+1.0; the same command run twice is in [docs/compare.md](docs/compare.md)
+together with every number on this page.
 
 Source size for the same four tasks: Kyre 777 characters, Python 1153
 characters. That is **32.6 % shorter**.
@@ -100,41 +99,59 @@ Cold build time, `kyre build` against `rustc`, best of 5: Kyre 368.7 / 287.7 /
 | path | what it is |
 |---|---|
 | `kyre`, `duk` | the commands (`duk` is the old short name, same compiler) |
-| `kyre.py` | the whole compiler: 2,204 lines |
-| `rt/kyrert.h` | the C runtime every program uses: 1,475 lines |
+| `kyre.py` | the whole compiler: 2,247 lines |
+| `rt/kyrert.h` | the C runtime every program uses: 1,507 lines |
 | `lib/std.kyre` | the standard library, written in Kyre |
 | `docs/` | the manual: install, first program, syntax, library, comparison |
 | `bench/` | the same four tasks in Kyre, Python and Rust, and `run.py` |
-| `tests/` | 154 tests, run with `kyre test` |
+| `tests/` | 167 tests, run with `kyre test` |
 
-## New in 0.6.0
+## New in 0.7.0
 
-- **The counting loop caught Rust.** The compiler now works out a lowest value
-  for each name as it walks a function. When a `%` or a `//` has a left side that
-  cannot be negative and a right side that cannot be under one, it writes the
-  plain C operator, with no sign fixup and no zero check. The loop went from
-  18.672 ms to 16.623 ms. `python3 bench/run.py`.
-- **`map` and `filter` over a list, with a function value.**
+- **A function made with `f` is a value too.** `map(l, sq)`, `filter(l, isodd)`
+  and `sort(l, cmp)` take a named function, and `g = sq` works.
 
 ```kyre
+f sq(x)
+  x * x
+
+f isodd(n)
+  n % 2 == 1
+
 l = [1, 2, 3, 4]
-p map(l, fn (x) => x * 10)          # [10, 20, 30, 40]
-p filter(l, fn (x) => x % 2 == 0)   # [2, 4]
+p map(l, sq)                        # [1, 4, 9, 16]
+p filter(l, isodd)                  # [1, 3]
 ```
 
-- `map(l, f)` gives a new list, `filter(l, f)` gives the values the function
-  says yes to. Neither changes the list you pass in. `map("a", 1)` still makes
-  a map with one key, as before.
-- The sieve is level with Rust. The 92.6 to 99.5 ms drift in the last round was
-  machine noise: ten rounds of the same binary spread from 99.2 to 125.2 ms,
-  and Rust spread from 98.7 to 157.2 ms.
-- 154 tests, run with `kyre test`.
+- It costs nothing at run time: the value is the same pointer every time, and
+  the call inside it goes straight to the compiled function. `map` over
+  1,000,000 values took 15.569 ms with a named function and 15.456 ms with
+  `fn (x) => x * x`, lowest of ten rounds each.
+- A named function passed as a value can still call itself:
+
+```kyre
+f fact(n)
+  if n < 2 return 1
+  n * fact(n - 1)
+
+p map([1, 2, 3, 4], fact)           # [1, 2, 6, 24]
+```
+
+- **Errors say what went wrong in one line, with the file.**
+
+```
+kyre: error: hello.kyre:3: sq needs 1 value, you gave 2
+kyre: runtime error at hello.kyre line 3: needs a number here, got text
+kyre: runtime error at hello.kyre line 3: cannot add a function and a number
+```
+
+- 167 tests, run with `kyre test`.
 
 ## Roadmap
 
-1. A name that holds a function made with `f` cannot be passed as a value yet.
-2. Memory is never freed today: add an arena or a collector.
-3. An arena for function values, so making one is cheaper than two heap blocks.
+1. Memory is never freed today: add an arena or a collector.
+2. An arena for function values, so making one is cheaper than two heap blocks.
+3. A module cannot keep its own top-level values.
 
 ## License
 

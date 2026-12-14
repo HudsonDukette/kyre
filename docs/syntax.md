@@ -200,6 +200,45 @@ outside.
 A function value is a value like any other: `type(f)` is `fn`, `p f` prints
 `<fn>`, and `len(f)` is 0.
 
+## A named function as a value
+
+A function made with `f` is a value too. Its name works anywhere a function
+value is expected, and the call inside it goes straight to the compiled
+function, so it costs nothing at run time.
+
+```kyre
+f sq(x)
+  x * x
+
+f isodd(n)
+  n % 2 == 1
+
+f rev(a, b)
+  b - a
+
+l = [1, 2, 3, 4]
+p map(l, sq)
+p filter(l, isodd)
+sort(l, rev)
+p l
+```
+
+A name that holds one is a value the same way: `g = sq` then `g(5)` is 25. A
+named function used as a value can still call itself, because the call inside
+its own body does not go through the value:
+
+```kyre
+f fact(n)
+  if n < 2 return 1
+  n * fact(n - 1)
+
+p map([1, 2, 3, 4], fact)
+```
+
+```
+[1, 2, 6, 24]
+```
+
 ## map and filter
 
 `map(l, f)` makes a new list with one result for each value in `l`. `filter(l,
@@ -236,12 +275,18 @@ map with one key, as it always has.
 
 ## Errors
 
-All errors name the file and the line.
+All errors name the file and the line, and say what went wrong in one line.
 
 ```
 kyre: error: hello.kyre:3: unknown name 'nme'
-kyre: runtime error at line 4: list index 5 is out of range (length 3)
+kyre: error: hello.kyre:6: sq needs 1 value, you gave 2
+kyre: runtime error at hello.kyre line 4: list index 5 is out of range (length 3)
+kyre: runtime error at hello.kyre line 5: needs a number here, got text
+kyre: runtime error at hello.kyre line 6: cannot add a function and a number
 ```
+
+A wrong number of values is found before the program runs. A wrong kind of
+value is found when that line runs, because a name can hold any value.
 
 ## What Kyre does not have yet
 

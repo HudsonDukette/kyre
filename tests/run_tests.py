@@ -131,6 +131,18 @@ CASES = [
     ("map_filter_words", 'w = split("a bb ccc")\np filter(w, fn (s) => len(s) > 1), map(w, fn (s) => upper(s))\n',
      '["bb", "ccc"] ["A", "BB", "CCC"]\n'),
 
+    # -- a function of the program used as a value
+    ("name_fn_map", "f sq(x)\n  x * x\np map([1, 2, 3], sq)\n", "[1, 4, 9]\n"),
+    ("name_fn_filter", "f isodd(n)\n  n % 2 == 1\np filter([1, 2, 3], isodd)\n", "[1, 3]\n"),
+    ("name_fn_sort", "f big(a, b)\n  b - a\nl = [1, 3, 2]\np sort(l, big)\n", "[3, 2, 1]\n"),
+    ("name_fn_alias", "f sq(x)\n  x * x\ng = sq\np g(5)\n", "25\n"),
+    ("name_fn_type", "f sq(x)\n  x * x\np type(sq), sq\n", "fn <fn>\n"),
+    ("name_fn_direct_still", "f sq(x)\n  x * x\np sq(5)\n", "25\n"),
+    ("name_fn_recursive", "f fact(n)\n  if n < 2 return 1\n  n * fact(n - 1)\np map([1, 2, 3, 4], fact)\n",
+     "[1, 2, 6, 24]\n"),
+    ("name_fn_self_passed", "f down(n, g)\n  if n < 1 return 0\n  n + g(n - 1, g)\np down(4, down)\n", "10\n"),
+    ("name_fn_in_list", "f sq(x)\n  x * x\nl = [sq, sq]\np l[0](3), l[1](4)\n", "9 16\n"),
+
     # -- the very smallest sign proofs
     ("mod_negative_var", "a = 0 - 5\np a % 3, a // 2\n", "1 -3\n"),
     ("mod_positive_loop", "s = 0\nfor i in 0..4\n  s = (s * 31 + i) % 1000000007\np s\n", "1026\n"),
@@ -195,6 +207,8 @@ CASES = [
 
 ERR_CASES = [
     ("err_unknown_name", "p nope\n", "unknown name"),
+    # a named function used as a value still needs the right number of values
+    ("err_fn_arg_count", "f sq(x)\n  x * x\np sq(1, 2)\n", "sq needs 1 value, you gave 2"),
     ("err_unknown_func", "nope(1)\n", "unknown function"),
     ("err_bad_indent", "if true\n  p 1\n p 2\n", "line up"),
     ("err_unclosed_string", 'p "abc\n', "never ends"),
@@ -245,6 +259,13 @@ RUN_CASES = [
     ("run_index", "l = [1]\np l[5]\n", "out of range", 2),
     ("run_not_a_list", "p len(5)\n", "", 1),
     ("run_filter_not_fn", "p filter([1], 3)\n", "must be a function", 1),
+    ("run_fn_wrong_type", 'f sq(n: int) -> int\n  n * n\np sq("hi")\n',
+     "needs a number here, got text", 3),
+    ("run_fn_as_number", "f sq(x)\n  x * x\np sq + 1\n",
+     "cannot add a function and a number", 3),
+    # a call through a value does not know the line, but it names the file
+    ("run_fn_value_count", "f sq(x)\n  x * x\ng = sq\np g(1, 2)\n",
+     "sq takes 1 value, you gave 2", None),
 ]
 
 ARG_CASES = [
@@ -343,6 +364,9 @@ def main():
                 continue
             if res.returncode == 0:
                 fails.append((name, "should have stopped with an error"))
+            elif line is None:
+                if needle not in res.stderr:
+                    fails.append((name, "wrong error: " + res.stderr.strip()))
             elif "line %d" % line not in res.stderr:
                 fails.append((name, "error does not name line %d: %s" % (line, res.stderr.strip())))
 
