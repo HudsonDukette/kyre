@@ -36,7 +36,7 @@ struct KList {
   long long n, cap;
 };
 
-enum { T_NIL = 0, T_INT, T_FLT, T_BOOL, T_STR, T_LIST, T_MAP, T_FN };
+enum { T_NIL = 0, T_INT, T_FLT, T_BOOL, T_STR, T_LIST, T_MAP, T_FN, T_OBJ };
 
 struct KVal {
   int t;
@@ -47,8 +47,20 @@ struct KVal {
     KList *l;
     KMap *m;
     KFn *f;
+    void *o;   /* a struct of the program: the kind pointer is its first word */
   } u;
 };
+
+/* A kind of struct, made by the compiler. A struct of the program starts with
+ * this pointer, so a field read is the plain C read ((S_Point *)v.u.o)->x. */
+typedef struct KKind KKind;
+struct KKind {
+  const char *name;
+  KStr (*show)(void *o);   /* used by p, by string building and by map keys */
+};
+
+/* The first word of a struct of the program points at its kind. */
+#define KX_KIND(o) (*(const KKind **)(o))
 
 /* A function value: a plain C function pointer plus the values it took from
  * the code around it when it was made. Calling one is a direct call, not a
@@ -316,6 +328,8 @@ static KStr kx_str_of_val(KVal v) {
     return s;
   case T_STR:
     return v.u.s;
+  case T_OBJ:
+    return KX_KIND(v.u.o)->show(v.u.o);
   case T_FN: {
     char *p = (char *)kx_alloc(5);
     memcpy(p, "<fn>", 4);
@@ -564,6 +578,42 @@ static void kx_map_grow(KMap *m, long long want) {
   free(old);
 }
 
+KX_HOT KVal kx_add(KVal a, KVal b, long long line);
+KX_HOT KVal kx_index(KVal o, KVal i, long long line);
+KX_HOT void kx_index_set(KVal o, KVal i, KVal v, long long line);
+KX_HOT long long kx_truth(KVal v);
+static KVal kx_has(KVal m, KVal k, long long line);
+
+/* m[k] = (m[k] if has(m, k) else base) + 1, with one walk instead of three.
+ * Counting things in a map is the common job, so it gets its own path. */
+KX_HOT void kx_map_bump(KVal mv, KVal key, long long base, long long line) {
+  if (mv.t != T_MAP) {
+    /* a list or a string: do exactly what the three calls would have done */
+    KVal cur = kx_truth(kx_has(mv, key, line)) ? kx_index(mv, key, line) : kx_int(base);
+    kx_index_set(mv, key, kx_add(cur, kx_int(1), line), line);
+    return;
+  }
+  KMap *m = mv.u.m;
+  KStr k = kx_key_str(key);
+  uint64_t h, w;
+  kx_hash_key(k.p, k.n, &h, &w);
+  KEnt *e = kx_map_slot(m, k.p, k.n, h, w);
+  KVal cur;
+  if (e->h == h) {
+    cur = e->v;
+  } else {
+    if (e->h == 0) m->used++;
+    e->h = h;
+    e->kn = k.n;
+    e->k8 = w;
+    e->k = k.p;
+    m->n++;
+    cur = kx_int(base);
+  }
+  e->v = kx_add(cur, kx_int(1), line);
+  if (m->used * 2 >= m->cap) kx_map_grow(m, m->cap * 2);
+}
+
 KX_HOT KVal kx_map_get(KMap *m, KVal key) {
   KStr k = kx_key_str(key);
   uint64_t h, w;
@@ -628,6 +678,7 @@ KX_HOT int kx_rank(KVal v) {
   case T_LIST: return 3;
   case T_MAP: return 4;
   case T_FN: return 5;
+  case T_OBJ: return 6;
   }
   return 4;
 }
@@ -673,6 +724,7 @@ KX_HOT long long kx_truth(KVal v) {
   case T_LIST: return v.u.l->n != 0;
   case T_MAP: return v.u.m->n != 0;
   case T_FN: return 1;
+  case T_OBJ: return 1;
   }
   return 0;
 }
@@ -789,6 +841,7 @@ static const char *kx_kind(KVal v) {
   case T_LIST: return "a list";
   case T_MAP: return "a map";
   case T_FN: return "a function";
+  case T_OBJ: return KX_KIND(v.u.o)->name;
   }
   return "a value";
 }
@@ -995,6 +1048,16 @@ static KVal kx_pop(KVal lst, long long line) {
   if (lst.t != T_LIST) kx_die(line, "pop needs a list");
   if (lst.u.l->n == 0) kx_die(line, "pop from an empty list");
   return lst.u.l->a[--lst.u.l->n];
+}
+
+/* ---------- structs of the program ---------- */
+
+/* Wrap a struct the compiler made in a value. No allocation and no copy. */
+KX_HOT KVal kx_obj_val(void *o) {
+  KVal v;
+  v.t = T_OBJ;
+  v.u.o = o;
+  return v;
 }
 
 /* ---------- functions as values ---------- */
@@ -1427,6 +1490,7 @@ static KVal kx_type(KVal v) {
   case T_LIST: return kx_str("list");
   case T_MAP: return kx_str("map");
   case T_FN: return kx_str("fn");
+  case T_OBJ: return kx_str(KX_KIND(v.u.o)->name);
   }
   return kx_str("?");
 }

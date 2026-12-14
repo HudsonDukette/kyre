@@ -200,6 +200,65 @@ outside.
 A function value is a value like any other: `type(f)` is `fn`, `p f` prints
 `<fn>`, and `len(f)` is 0.
 
+## struct
+
+A struct names a record and the kind of every field. Say it once, at the top
+of a file:
+
+```kyre
+struct Point
+  x: int
+  y: int
+```
+
+Then `Point(1, 2)` makes one. A field is read and written with a dot, and the
+dot is a plain C read at a fixed place in the record, not a lookup:
+
+```kyre
+p1 = Point(1, 2)
+p1.x = 5
+p p1.x, p1.y
+p p1
+```
+
+```
+5 2
+Point(x=5, y=2)
+```
+
+A field can hold any type, and another struct:
+
+```kyre
+struct Line
+  a: Point
+  b: Point
+  name: str
+
+l = Line(Point(1, 2), Point(3, 4), "wall")
+p l.a.x + l.b.y
+p l
+```
+
+```
+5
+Line(a=Point(x=1, y=2), b=Point(x=3, y=4), name=wall)
+```
+
+A struct goes anywhere a value goes: into a function, into a function value,
+into a list or a map, and out again.
+
+```kyre
+f scale(q: Point, k: int) -> Point
+  Point(q.x * k, q.y * k)
+
+p map([Point(1, 1), Point(2, 2)], fn (q) => q)
+p scale(Point(2, 3), 10)
+```
+
+A list of one kind of struct keeps that kind, so `l[0].x` reads a field. A
+list built at run time, with `push`, does not: a field read there needs the
+compiler to know the kind.
+
 ## A named function as a value
 
 A function made with `f` is a value too. Its name works anywhere a function

@@ -28,42 +28,81 @@ The four tasks:
 
 ## Run time
 
-The same command run twice, one after the other, minutes apart:
+The same command run twice, minutes apart:
 
 | task | Kyre ms | Python ms | Rust ms | Python / Kyre | Kyre / Rust |
 |---|---|---|---|---|---|
-| loop | 17.902 | 313.742 | 17.562 | 17.5x | 1.02x |
-| fib | 1.385 | 86.223 | 1.943 | 62.3x | 0.71x |
-| sieve | 97.426 | 3232.219 | 100.835 | 33.2x | 0.97x |
-| wordfreq | 0.063 | 0.302 | 0.052 | 4.8x | 1.21x |
+| loop | 19.887 | 363.879 | 17.810 | 18.3x | 1.12x |
+| fib | 1.266 | 86.673 | 1.923 | 68.5x | 0.66x |
+| sieve | 102.564 | 3853.162 | 101.782 | 37.6x | 1.01x |
+| wordfreq | 0.058 | 0.286 | 0.049 | 4.9x | 1.18x |
 
 | task | Kyre ms | Python ms | Rust ms | Python / Kyre | Kyre / Rust |
 |---|---|---|---|---|---|
-| loop | 17.392 | 296.400 | 17.247 | 17.0x | 1.01x |
-| fib | 1.362 | 81.800 | 1.898 | 60.1x | 0.72x |
-| sieve | 102.068 | 3277.774 | 90.968 | 32.1x | 1.12x |
-| wordfreq | 0.056 | 0.293 | 0.050 | 5.2x | 1.12x |
+| loop | 17.345 | 320.913 | 16.872 | 18.5x | 1.03x |
+| fib | 1.303 | 89.289 | 1.712 | 68.5x | 0.76x |
+| sieve | 118.162 | 4081.326 | 106.483 | 34.5x | 1.11x |
+| wordfreq | 0.062 | 0.323 | 0.058 | 5.2x | 1.07x |
 
 Read the last column as "how many times slower than Rust". Below 1.0 means
-faster. Kyre is level with Rust on the counting loop and on the sieve, faster
-on `fib`, and 1.1x to 1.2x slower on the word count. Kyre is faster than Python
-on all four tasks.
-
-The sieve moves between 0.97x and 1.12x and the word count between 1.12x and
-1.21x from one run to the next with no code change. That is the machine, not
-the language; the section below shows how far a single binary moves.
+faster. Kyre is level with Rust on the sieve, faster on `fib`, and 1.03x to
+1.12x slower on the counting loop. The word count is 0.05 to 0.06 ms, where the
+machine alone moves the answer by 10 percent. Kyre is faster than Python on all
+four tasks.
 
 ## Before and after this round
 
-| task | Kyre 0.6.0 ms | Kyre 0.7.0 ms | Rust 0.6.0 | Rust 0.7.0 | Kyre / Rust 0.6.0 | Kyre / Rust 0.7.0 |
+| task | Kyre 0.7.0 ms | Kyre 0.8.0 ms | Rust 0.7.0 | Rust 0.8.0 | Kyre / Rust 0.7.0 | Kyre / Rust 0.8.0 |
 |---|---|---|---|---|---|---|
-| loop | 16.623 | 17.902 | 16.607 | 17.562 | 1.00x | 1.02x |
-| fib | 1.322 | 1.385 | 1.857 | 1.943 | 0.71x | 0.71x |
-| sieve | 97.156 | 97.426 | 95.427 | 100.835 | 1.02x | 0.97x |
-| wordfreq | 0.056 | 0.063 | 0.051 | 0.052 | 1.10x | 1.21x |
+| loop | 17.902 | 19.887 | 17.562 | 17.810 | 1.02x | 1.12x |
+| fib | 1.385 | 1.266 | 1.943 | 1.923 | 0.71x | 0.66x |
+| sieve | 97.426 | 102.564 | 100.835 | 101.782 | 0.97x | 1.01x |
+| wordfreq | 0.063 | 0.058 | 0.052 | 0.049 | 1.21x | 1.18x |
 
-This round did not touch any of the four benchmark programs. The differences
-are the machine: every number moved in the same direction, Rust included.
+This round did not touch the four benchmark programs, and every number moved
+the same way on both sides, which is the machine. The word count is the one
+that had code changes: 0.063 ms to 0.058 ms in the run above, and the section
+below says why that is not yet a proven win.
+
+## Structs: what a field read costs
+
+`kyre emit` for `p1.x`, where `p1` holds a `Point`:
+
+```c
+kx_add(kx_index(g_nums, kx_int(g_j), 18), kx_int(((S_P *)g_q.u.o)->f_x), 18)
+```
+
+and for `p1.x = 5`, the write:
+
+```c
+((S_Point *)(g_p1).u.o)->f_x = 5LL;
+```
+
+That is one load of the record pointer and a load at a fixed offset. There is
+no name, no hash and no search. One program, one build, six rounds, each round
+running both loops over the same 1,000,000 rounds:
+
+| 1,000,000 rounds of `s += nums[j] + ...` | lowest | highest |
+|---|---|---|
+| `+ 7`, a constant | 16.613 ms | 47.730 ms |
+| `+ q.x`, a field read | 16.656 ms | 25.327 ms |
+
+The two are the same within the noise, and the lowest of each is 0.04 ms apart
+in 16.6 ms. The read itself is one load the compiler keeps in a register.
+
+## Building text in a loop
+
+`s += part` writes into the end of the string and keeps the spare room, so a
+loop of 10,000 parts grows the buffer a handful of times instead of copying the
+whole string every step. One program, one build, five rounds:
+
+| what | lowest | highest |
+|---|---|---|
+| 10,000 parts (100,000 bytes) | 0.261 ms | 0.286 ms |
+| 20,000 parts (200,000 bytes) | 0.532 ms | 0.592 ms |
+
+Twice the parts, twice the time: the loop is linear, not quadratic. The emitted
+C is one call per step, `g_s = kx_add(g_s, KX_LIT("0123456789"), 4);`.
 
 ## A named function as a value, and a closure
 
@@ -177,6 +216,37 @@ Ten rounds of the same two binaries, run one after the other:
 The spread is 25% on the Kyre side and 59% on the Rust side. The machine moves
 by more than the difference between the two languages on this task.
 
+## Word counting: one map walk instead of three
+
+The idiom `c[w] = (c[w] if has(c, w) else 0) + 1` asked the map for the same
+key three times. `kyre emit` showed it:
+
+```c
+kx_index_set(v_c, v_w, kx_add((((((kx_truth(kx_has(v_c, v_w, 4))) != 0))) ? (kx_index(v_c, v_w, 4)) : (kx_int(0LL))), kx_int(1LL), 4), 4);
+```
+
+The last slot found is remembered in the runtime, so the three calls were not
+three full walks, but each one still hashed the key and checked the slot. The
+compiler now sees this shape and writes one call:
+
+```c
+kx_map_bump(v_c, v_w, 0LL, 4);
+```
+
+One hash, one walk, one add. Measured on the count part of the word program
+alone, five rounds each:
+
+| count 2,700 words into a map | lowest | highest |
+|---|---|---|
+| before | 0.062 ms | 0.076 ms |
+| after | 0.068 ms | 0.069 ms |
+
+The change does not show above the noise of this machine; the rounded answer is
+"the same". The full word program, as `python3 bench/run.py` measures it, went
+from 0.063 ms to 0.058 ms in the run above and from 0.062 to 0.062 ms in the
+other. What is left in the word count is not one thing: hashing 2,700 short
+keys, the split walk, and the two clocks the program reads.
+
 ## Which C compiler, for which program
 
 Kyre writes C, so the C compiler picks half the speed:
@@ -244,13 +314,14 @@ kyre test
 ```
 
 ```
-167 tests, 167 passed, 0 failed
+181 tests, 181 passed, 0 failed
 ```
 
 The suite builds and runs every case for real, including the ones that must
 fail, and checks that a run time error names the right line. It covers function
 values, a named function used as a value, recursion through a value, `map` and
-`filter`, the sign rules of `%` and `//`, and the text of three error messages.
+`filter`, structs with nested fields and fields of text, the sign rules of `%`
+and `//`, and the text of five error messages.
 
 ## What this does not say
 

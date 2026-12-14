@@ -4,7 +4,7 @@ A small, fast programming language built for code written by AI.
 
 By **Hudson Dukette**.
 
-Version 0.7.0. Docs: https://kyre-docs-pmeatg.freebuff.site
+Version 0.8.0. Docs: https://kyre-docs-pmeatg.freebuff.site
 
 Kyre aims at three things:
 
@@ -73,10 +73,10 @@ opt-level=3 -C target-cpu=native`.
 
 | task | Kyre | Python | Rust | Kyre vs Python | Kyre vs Rust |
 |---|---|---|---|---|---|
-| loop, 5M hash rounds | 17.9 ms | 313.7 ms | 17.6 ms | 17.5x faster | level |
-| fib(30) | 1.39 ms | 86.2 ms | 1.94 ms | 62.3x faster | 1.40x faster |
-| sieve to 1,000,000 | 97.4 ms | 3232 ms | 100.8 ms | 33.2x faster | 1.03x faster |
-| word count | 0.063 ms | 0.302 ms | 0.052 ms | 4.8x faster | 1.21x slower |
+| loop, 5M hash rounds | 19.9 ms | 363.9 ms | 17.8 ms | 18.3x faster | 1.12x slower |
+| fib(30) | 1.27 ms | 86.7 ms | 1.92 ms | 68.5x faster | 1.52x faster |
+| sieve to 1,000,000 | 102.6 ms | 3853 ms | 101.8 ms | 37.6x faster | level |
+| word count | 0.058 ms | 0.286 ms | 0.049 ms | 4.9x faster | 1.18x slower |
 
 Kyre is faster than Python on all four tasks, faster than Rust on `fib` and the
 sieve, and level with Rust on the counting loop. The machine moves by 10 to 25
@@ -99,12 +99,43 @@ Cold build time, `kyre build` against `rustc`, best of 5: Kyre 368.7 / 287.7 /
 | path | what it is |
 |---|---|
 | `kyre`, `duk` | the commands (`duk` is the old short name, same compiler) |
-| `kyre.py` | the whole compiler: 2,247 lines |
-| `rt/kyrert.h` | the C runtime every program uses: 1,507 lines |
+| `kyre.py` | the whole compiler: 2,467 lines |
+| `rt/kyrert.h` | the C runtime every program uses: 1,571 lines |
 | `lib/std.kyre` | the standard library, written in Kyre |
 | `docs/` | the manual: install, first program, syntax, library, comparison |
 | `bench/` | the same four tasks in Kyre, Python and Rust, and `run.py` |
-| `tests/` | 167 tests, run with `kyre test` |
+| `tests/` | 181 tests, run with `kyre test` |
+
+## New in 0.8.0
+
+- **`struct`: a record with typed fields.** Say what the fields are once, then
+  make values, read and write fields, pass them to functions and closures, and
+  put them in lists and maps.
+
+```kyre
+struct Point
+  x: int
+  y: int
+
+p1 = Point(1, 2)
+p1.x = 5
+p p1            # Point(x=5, y=2)
+p p1.x, p1.y
+```
+
+- A field read is a plain C read at a fixed offset: `((S_Point *)(v_p).u.o)->f_x`
+  (from `kyre emit`). No lookup, no name, no hash. One million field reads in a
+  loop took 16.656 ms against 16.613 ms for the same loop with a constant, so
+  the read itself is below what this machine can show.
+- **Building text in a loop is one growth, not a copy per step.** `s += part`
+  writes into the end of the string and keeps the spare room, so 10,000 parts
+  (100,000 bytes) took 0.261 ms and 20,000 parts 0.532 ms: twice the parts,
+  twice the time.
+- **Counting in a map does one walk, not three.** `c[w] = (c[w] if has(c, w)
+  else 0) + 1` now becomes one call, `kx_map_bump`. Measured on the word count:
+  0.062 ms before, 0.058-0.062 ms after, which is inside the noise of this
+  machine; the change is in and the C shows one call.
+- 181 tests, run with `kyre test`.
 
 ## New in 0.7.0
 
@@ -149,8 +180,10 @@ kyre: runtime error at hello.kyre line 3: cannot add a function and a number
 
 ## Roadmap
 
-1. Memory is never freed today: add an arena or a collector.
-2. An arena for function values, so making one is cheaper than two heap blocks.
+1. A struct in a list keeps its kind at run time, but a field can only be read
+   when the compiler knows the kind. `for p in points` then `p.x` does not
+   compile yet.
+2. Memory is never freed today: add an arena or a collector.
 3. A module cannot keep its own top-level values.
 
 ## License

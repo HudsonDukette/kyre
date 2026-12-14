@@ -143,6 +143,23 @@ CASES = [
     ("name_fn_self_passed", "f down(n, g)\n  if n < 1 return 0\n  n + g(n - 1, g)\np down(4, down)\n", "10\n"),
     ("name_fn_in_list", "f sq(x)\n  x * x\nl = [sq, sq]\np l[0](3), l[1](4)\n", "9 16\n"),
 
+    # -- structs
+    ("struct_make", "struct P\n  x: int\n  y: int\nq = P(1, 2)\np q.x, q.y\n", "1 2\n"),
+    ("struct_print", "struct P\n  x: int\n  y: int\np P(1, 2)\n", "P(x=1, y=2)\n"),
+    ("struct_set", "struct P\n  x: int\n  y: int\nq = P(1, 2)\nq.x = 9\np q\n", "P(x=9, y=2)\n"),
+    ("struct_add_assign", "struct P\n  x: int\n  y: int\nq = P(1, 2)\nq.x += 5\np q.x\n", "6\n"),
+    ("struct_text_field", 'struct W\n  name: str\n  n: int\nw = W("hi", 3)\np w.name, w.n\n',
+     "hi 3\n"),
+    ("struct_nested", "struct P\n  x: int\n  y: int\nstruct L\n  a: P\n  b: P\n\nl = L(P(1, 2), P(3, 4))\np l.a.x + l.b.y\n", "5\n"),
+    ("struct_in_list", "struct P\n  x: int\n  y: int\nl = [P(1, 1), P(2, 2)]\np l[1].x, len(l)\n", "2 2\n"),
+    ("struct_in_map", 'struct P\n  x: int\n  y: int\nm = {"a": P(7, 8)}\np m["a"]\n',
+     "P(x=7, y=8)\n"),
+    ("struct_arg", "struct P\n  x: int\n  y: int\nf sx(q: P) -> int\n  q.x\np sx(P(4, 5))\n", "4\n"),
+    ("struct_return", "struct P\n  x: int\n  y: int\nf two(k: int) -> P\n  P(k, k * 2)\np two(3)\n", "P(x=3, y=6)\n"),
+    ("struct_closure", "struct P\n  x: int\n  y: int\np map([1, 2], fn (k) => P(k, k))\n",
+     "[P(x=1, y=1), P(x=2, y=2)]\n"),
+    ("struct_type", "struct P\n  x: int\nq = P(1)\np type(q)\n", "P\n"),
+
     # -- the very smallest sign proofs
     ("mod_negative_var", "a = 0 - 5\np a % 3, a // 2\n", "1 -3\n"),
     ("mod_positive_loop", "s = 0\nfor i in 0..4\n  s = (s * 31 + i) % 1000000007\np s\n", "1026\n"),
@@ -209,6 +226,8 @@ ERR_CASES = [
     ("err_unknown_name", "p nope\n", "unknown name"),
     # a named function used as a value still needs the right number of values
     ("err_fn_arg_count", "f sq(x)\n  x * x\np sq(1, 2)\n", "sq needs 1 value, you gave 2"),
+    ("err_struct_field", "struct P\n  x: int\nq = P(1)\np q.z\n", "P has no field 'z'"),
+    ("err_struct_count", "struct P\n  x: int\nq = P(1, 2)\n", "P takes 1 value, you gave 2"),
     ("err_unknown_func", "nope(1)\n", "unknown function"),
     ("err_bad_indent", "if true\n  p 1\n p 2\n", "line up"),
     ("err_unclosed_string", 'p "abc\n', "never ends"),

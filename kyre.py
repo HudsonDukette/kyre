@@ -15,11 +15,12 @@
 
 import hashlib
 import os
+import re
 import shutil
 import sys
 import subprocess
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RT_DIR = os.path.join(HERE, "rt")
 LIB_DIR = os.path.join(HERE, "lib")
@@ -74,6 +75,7 @@ class KyreError(Exception):
 KEYWORDS = {
     "f", "if", "elif", "else", "while", "for", "in", "return", "break",
     "continue", "use", "and", "or", "not", "true", "false", "nil", "fn",
+    "struct",
 }
 OPS2 = ("**", "//", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "..", "->", "=>")
 OPS1 = "+-*/%<>=()[],:.{};"
@@ -269,9 +271,10 @@ BUILTIN_NAMES = {
     "p", "write", "println", "pr", "len", "str", "int", "num", "float",
     "type", "ms", "split", "join", "upper", "lower", "trim", "sort",
     "reverse", "push", "pop", "keys", "vals", "has", "del", "sum",
-    "min", "max", "abs", "sqrt", "floor", "ceil", "list", "map", "input",
+    "min", "max", "abs", "sqrt", "floor", "ceil",     "list", "map", "input",
     "argv", "args", "argc", "filter",
 }
+
 
 
 class Parser:
@@ -283,6 +286,7 @@ class Parser:
         # can be read as a call
         self.after_block = False   # the last thing read ended with an indented block
         self.fns_seen = set()
+        self.structs_seen = {}     # name -> [(field, type)]
         for j, tok in enumerate(toks):
             if tok[0] == "kw" and tok[1] == "f" and j + 1 < len(toks) and toks[j + 1][0] == "name":
                 self.fns_seen.add(toks[j + 1][1])
@@ -359,6 +363,8 @@ class Parser:
                 it = self.expr()
                 body = self.suite()
                 return ("for", name, it, body, tok[2])
+            if v == "struct":
+                return self.struct_decl()
             if v == "return":
                 self.next()
                 if self.at("nl") or self.at("eof") or self.at("dedent"):
@@ -405,6 +411,49 @@ class Parser:
                 return ("expr", ("call", tok[1], args, tok[2]), tok[2])
         return self.expr_stmt()
 
+    def typeref(self):
+        """A type word, or the name of a struct declared above this line."""
+        tok = self.peek()
+        if tok[0] != "name":
+            raise KyreError("expected a type here", tok[2], self.fname)
+        self.next()
+        if tok[1] in TYPE_WORDS:
+            return TYPE_WORDS[tok[1]]
+        if tok[1] in self.structs_seen:
+            return "obj:" + tok[1]
+        raise KyreError("unknown type %r (use int, float, str, list, map, any or a struct)" % tok[1],
+                        tok[2], self.fname)
+
+    def struct_decl(self):
+        """struct Point" and one "name: type" line for each field below it."""
+        line = self.next()[2]
+        name = self.expect("name")[1]
+        if name in self.structs_seen:
+            raise KyreError("struct %r is made twice" % name, line, self.fname)
+        self.endline()
+        if not self.at("indent"):
+            raise KyreError("a struct needs a field on the lines below it", line, self.fname)
+        self.next()
+        fields = []
+        while not self.at("dedent") and not self.at("eof"):
+            if self.at("nl"):
+                self.next()
+                continue
+            fn_tok = self.expect("name")
+            self.expect("op", ":")
+            ft = self.typeref()
+            for other, _t in fields:
+                if other == fn_tok[1]:
+                    raise KyreError("field %r is in %s twice" % (fn_tok[1], name), fn_tok[2], self.fname)
+            fields.append((fn_tok[1], ft))
+            while self.at("nl"):
+                self.next()
+        self.accept("dedent")
+        if not fields:
+            raise KyreError("a struct needs at least one field", line, self.fname)
+        self.structs_seen[name] = fields
+        return ("struct", name, fields, line)
+
     def func(self):
         line = self.next()[2]
         name = self.expect("name")[1]
@@ -415,21 +464,14 @@ class Parser:
                 pn = self.expect("name")[1]
                 pt = None
                 if self.accept("op", ":"):
-                    tt = self.expect("name")[1]
-                    if tt not in TYPE_WORDS:
-                        raise KyreError("unknown type %r (use int, float, str, list, map or any)" % tt,
-                                        line, self.fname)
-                    pt = TYPE_WORDS[tt]
+                    pt = self.typeref()
                 params.append((pn, pt))
                 if not self.accept("op", ","):
                     break
         self.expect("op", ")")
         ret = None
         if self.accept("op", "->"):
-            rt = self.expect("name")[1]
-            if rt not in TYPE_WORDS:
-                raise KyreError("unknown type %r (use int, float, str, list, map or any)" % rt, line, self.fname)
-            ret = TYPE_WORDS[rt]
+            ret = self.typeref()
         body = self.suite()
         return ("func", name, params, body, line, ret)
 
@@ -443,11 +485,7 @@ class Parser:
                 pn = self.expect("name")[1]
                 pt = None
                 if self.accept("op", ":"):
-                    tt = self.expect("name")[1]
-                    if tt not in TYPE_WORDS:
-                        raise KyreError("unknown type %r (use int, float, str, list, map or any)" % tt,
-                                        line, self.fname)
-                    pt = TYPE_WORDS[tt]
+                    pt = self.typeref()
                 params.append((pn, pt))
                 if not self.accept("op", ","):
                     break
@@ -528,8 +566,8 @@ class Parser:
         e = self.expr()
         if self.at("op") and self.peek()[1] in ASSIGN_OPS:
             op = self.next()[1]
-            if e[0] not in ("name", "index"):
-                raise KyreError("the left side of = must be a name or an item", line, self.fname)
+            if e[0] not in ("name", "index", "field"):
+                raise KyreError("the left side of = must be a name, an item or a field", line, self.fname)
             rhs = self.expr()
             if not self.after_block:
                 self.endline()
@@ -624,7 +662,11 @@ class Parser:
     def postfix(self):
         e = self.atom()
         while True:
-            if self.at("op", "("):
+            if self.at("op", "."):
+                line = self.next()[2]
+                nm = self.expect("name")
+                e = ("field", e, nm[1], line)
+            elif self.at("op", "("):
                 line = e[-1]
                 self.next()
                 args = []
@@ -755,6 +797,30 @@ def num_kind(t):
     return None
 
 
+def is_obj(t):
+    """True when the type is a struct of the program."""
+    return isinstance(t, str) and t.startswith("obj:")
+
+
+def obj_kind(t):
+    return t[4:]
+
+
+def ctype(t):
+    return CTYPE.get(t or DYN, "KVal")
+
+
+def zero(t):
+    return ZERO.get(t or DYN, "kx_nil()")
+
+
+def list_elem(t):
+    """The kind of the values inside a list of one kind of struct, else dyn."""
+    if isinstance(t, str) and t.startswith("list:obj:"):
+        return t[5:]
+    return DYN
+
+
 def join_t(a, b):
     if a is None:
         return b
@@ -806,10 +872,13 @@ class Program:
 
     def split(self):
         self.local_funcs = []
+        self.structs = {}
         self.top = []
         for s in self.stmts:
             if s[0] == "func":
                 self.local_funcs.append(s)
+            elif s[0] == "struct":
+                self.structs[s[1]] = s[2]
             else:
                 self.top.append(s)
 
@@ -835,6 +904,9 @@ class Checker:
             self.rsig[name] = f[5] if len(f) > 5 else None
         self.gtypes = {}
         self.module_consts = {}
+        self.structs = dict(getattr(prog, "structs", {}))
+        for sub in prog.modules.values():
+            self.structs.update(getattr(sub, "structs", {}))
 
     def run(self):
         for _ in range(8):
@@ -869,7 +941,9 @@ class Checker:
         if k == "assign":
             tgt, op, rhs = s[1], s[2], s[3]
             t = self.a_expr(rhs, env, fn)
-            if tgt[0] == "name":
+            if tgt[0] == "field":
+                self.a_expr(tgt, env, fn)
+            elif tgt[0] == "name":
                 n = tgt[1]
                 if op != "=":
                     t = join_t(env.get(n), t)
@@ -922,6 +996,15 @@ class Checker:
                 if p[0] == "expr":
                     self.a_expr(p[1], env, fn)
             return DYN
+        if k == "field":
+            t = self.a_expr(e[1], env, fn)
+            if not is_obj(t):
+                raise KyreError("this value has no field %r: give the name a struct type" % e[2],
+                                e[3], self.prog.main_file)
+            for fnm, ft in self.structs.get(obj_kind(t)) or ():
+                if fnm == e[2]:
+                    return ft
+            raise KyreError("%s has no field %r" % (obj_kind(t), e[2]), e[3], self.prog.main_file)
         if k == "name":
             if e[1] in env:
                 return env[e[1]]
@@ -987,6 +1070,13 @@ class Checker:
                                     (name, want, "" if want == 1 else "s", len(e[2])), e[3], self.prog.main_file)
                 r = self.rsig.get(name)
                 return r if r is not None else None
+            if name in self.structs:
+                fields = self.structs[name]
+                if len(e[2]) != len(fields):
+                    raise KyreError("%s takes %d value%s, you gave %d" %
+                                    (name, len(fields), "" if len(fields) == 1 else "s", len(e[2])),
+                                    e[3], self.prog.main_file)
+                return "obj:" + name
             if name in BUILTIN_RET:
                 if name in ("p", "write", "println", "pr"):
                     return None
@@ -998,9 +1088,9 @@ class Checker:
                 self.a_expr(a, env, fn)
             return DYN
         if k == "index":
-            self.a_expr(e[1], env, fn)
+            t = self.a_expr(e[1], env, fn)
             self.a_expr(e[2], env, fn)
-            return DYN
+            return list_elem(t)
         if k == "slice":
             self.a_expr(e[1], env, fn)
             self.a_expr(e[2], env, fn)
@@ -1011,8 +1101,14 @@ class Checker:
             self.a_expr(e[2], env, fn)
             return DYN
         if k == "list":
-            for x in e[1]:
-                self.a_expr(x, env, fn)
+            ts = [self.a_expr(x, env, fn) for x in e[1]]
+            # a list of one kind of struct keeps that kind, so l[0].x reads a
+            # field straight away
+            if not ts:
+                return DYN
+            first = ts[0]
+            if is_obj(first) and all(t == first for t in ts):
+                return "list:" + first
             return DYN
         if k == "map":
             for a, b in e[1]:
@@ -1312,6 +1408,9 @@ class Gen:
         tt = tt or DYN
         if ft == tt:
             return code
+        if is_obj(ft) or is_obj(tt):
+            # a struct is a value at the C level, so nothing to convert
+            return code
         if tt == INT:
             if ft in (FLT, BOOL):
                 return "(long long)(%s)" % code
@@ -1451,12 +1550,43 @@ class Gen:
     def gen_return(self, s):
         rt = self.rtype()
         if s[1] is None:
-            self.line("return %s;" % ("kx_nil()" if rt == DYN else ZERO[rt]))
+            self.line("return %s;" % ("kx_nil()" if rt == DYN else zero(rt)))
             return
         c, t = self.gen(s[1])
         self.line("return %s;" % self.coerce(c, t, rt, s[2]))
 
+    def count_idiom(self, tgt, op, rhs):
+        """c[k] = (c[k] if has(c, k) else 0) + 1 -- counting in a map. The
+        three map calls become one walk. Returns the base value, or None."""
+        if op != "=" or tgt[0] != "index":
+            return None
+        if rhs[0] != "bin" or rhs[1] != "+":
+            return None
+        one = rhs[3]
+        if not (one[0] == "num" and not one[2] and one[1] == 1):
+            return None
+        t = rhs[2]
+        if t[0] != "tern":
+            return None
+        yes, cond, no = t[1], t[2], t[3]
+        if not (cond[0] == "call" and cond[1] == "has" and len(cond[2]) == 2):
+            return None
+        if cond[2][0] != tgt[1] or cond[2][1] != tgt[2]:
+            return None
+        if yes[0] != "index" or yes[1] != tgt[1] or yes[2] != tgt[2]:
+            return None
+        if not (no[0] == "num" and not no[2]):
+            return None
+        return no[1]
+
     def gen_assign(self, tgt, op, rhs, line):
+        base = self.count_idiom(tgt, op, rhs)
+        if base is not None:
+            co, to = self.gen(tgt[1])
+            ci, ti = self.gen(tgt[2])
+            self.line("kx_map_bump(%s, %s, %dLL, %d);" %
+                      (self.as_dyn(co, to, line), self.as_dyn(ci, ti, line), base, line))
+            return
         cr, tr = self.gen(rhs)
         if tgt[0] == "name":
             name = tgt[1]
@@ -1483,6 +1613,21 @@ class Gen:
                 ac, at = self.arith(op[0], v, lt, code, tr, line)
                 self.line("%s = %s;" % (v, self.coerce(ac, at, lt, line)))
             return
+        # field assignment: p.x = value
+        if tgt[0] == "field":
+            co, to = self.gen(tgt[1])
+            if not is_obj(to):
+                raise KyreError("this value has no field %r: give the name a struct type" % tgt[2],
+                                line, self.prog.main_file)
+            kind = obj_kind(to)
+            ft = self.field_type(kind, tgt[2], line)
+            slot = "((S_%s *)(%s).u.o)->f_%s" % (kind, co, tgt[2])
+            if op == "=":
+                self.line("%s = %s;" % (slot, self.coerce(cr, tr, ft, line)))
+            else:
+                ac, at = self.arith(op[0], slot, ft, cr, tr, line)
+                self.line("%s = %s;" % (slot, self.coerce(ac, at, ft, line)))
+            return
         # item assignment: obj[i] = value
         co, to = self.gen(tgt[1])
         ci, ti = self.gen(tgt[2])
@@ -1504,6 +1649,69 @@ class Gen:
         self.ind -= 1
         self.line("}")
 
+    def field_type(self, kind, name, line):
+        for fnm, ft in self.ck.structs.get(kind) or ():
+            if fnm == name:
+                return ft
+        raise KyreError("%s has no field %r" % (kind, name), line, self.prog.main_file)
+
+    def gen_field(self, e):
+        """p.x is a plain C read of a field at a fixed offset."""
+        co, to = self.gen(e[1])
+        if not is_obj(to):
+            raise KyreError("this value has no field %r: give the name a struct type" % e[2],
+                            e[3], self.prog.main_file)
+        kind = obj_kind(to)
+        ft = self.field_type(kind, e[2], e[3])
+        acc = "((S_%s *)%%s.u.o)->f_%s" % (kind, e[2])
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*|self->env\[[0-9]+\]", co or ""):
+            return acc % co, ft
+        t = self.tmp()
+        return "({ KVal %s = %s; %s; })" % (t, co, acc % t), ft
+
+    def gen_structs(self):
+        """The C for every struct: a plain C struct, a kind, a constructor and
+        the code that turns one into text."""
+        if not self.ck.structs:
+            return
+        for name, fields in self.ck.structs.items():
+            mem = ["const KKind *k"] + ["%s f_%s" % (ctype(ft), fn) for fn, ft in fields]
+            self.line("typedef struct { %s; } S_%s;" % ("; ".join(mem), name))
+        self.line("")
+        for name, fields in self.ck.structs.items():
+            self.line("static KStr u_show_%s(void *o);" % name)
+            self.line('static const KKind kk_%s = {"%s", u_show_%s};' % (name, name, name))
+            ps = ", ".join("%s f_%s" % (ctype(ft), fn) for fn, ft in fields)
+            self.line("static KVal c_%s(%s) {" % (name, ps))
+            self.ind += 1
+            self.line("S_%s *o = (S_%s *)kx_alloc(sizeof(S_%s));" % (name, name, name))
+            self.line("o->k = &kk_%s;" % name)
+            for fn, ft in fields:
+                self.line("o->f_%s = f_%s;" % (fn, fn))
+            self.line("return kx_obj_val(o);")
+            self.ind -= 1
+            self.line("}")
+        for name, fields in self.ck.structs.items():
+            self.line("static KStr u_show_%s(void *p) {" % name)
+            self.ind += 1
+            self.line("S_%s *o = (S_%s *)p;" % (name, name))
+            parts = ['KX_LIT("%s(")' % name]
+            for i, (fn, ft) in enumerate(fields):
+                if i:
+                    parts.append('KX_LIT(", ")')
+                parts.append('KX_LIT("%s=")' % fn)
+                if ft in (INT, BOOL):
+                    parts.append("kx_int(o->f_%s)" % fn)
+                elif ft == FLT:
+                    parts.append("kx_flt(o->f_%s)" % fn)
+                else:
+                    parts.append("o->f_%s" % fn)
+            parts.append('KX_LIT(")")')
+            self.line("return kx_str_of_val(kx_concat(%d, %s));" % (len(parts), ", ".join(parts)))
+            self.ind -= 1
+            self.line("}")
+        self.line("")
+
     def gen_for(self, s):
         name, it, body, line = s[1], s[2], s[3], s[4]
         v = self.vname(name, line)
@@ -1515,7 +1723,7 @@ class Gen:
                 iv = self.tmp()
                 self.line("for (long long %s = %s; %s < %s; %s++) {" % (iv, ca, iv, cb, iv))
                 self.ind += 1
-                self.line("%s %s = %s;" % (CTYPE[vt], v, self.coerce(iv, INT, vt, line)))
+                self.line("%s %s = %s;" % (ctype(vt), v, self.coerce(iv, INT, vt, line)))
                 for st in body:
                     self.gen_stmt(st)
                 self.ind -= 1
@@ -1538,7 +1746,7 @@ class Gen:
             self.line("KVal %s;" % wv)
             self.line("while (kx_split_next(&%s, &%s)) {" % (iv, wv))
             self.ind += 1
-            self.line("%s %s = %s;" % (CTYPE[vt], v, self.coerce(wv, DYN, vt, line)))
+            self.line("%s %s = %s;" % (ctype(vt), v, self.coerce(wv, DYN, vt, line)))
             for st in body:
                 self.gen_stmt(st)
             self.ind -= 1
@@ -1554,7 +1762,7 @@ class Gen:
         self.line("KVal %s = kx_iter_list(%s, %d);" % (lst, self.as_dyn(cv, tv, line), line))
         self.line("for (long long %s = 0; %s < %s.u.l->n; %s++) {" % (ix, ix, lst, ix))
         self.ind += 1
-        self.line("%s %s = %s;" % (CTYPE[vt], v, self.coerce("%s.u.l->a[%s]" % (lst, ix), DYN, vt, line)))
+        self.line("%s %s = %s;" % (ctype(vt), v, self.coerce("%s.u.l->a[%s]" % (lst, ix), DYN, vt, line)))
         for st in body:
             self.gen_stmt(st)
         self.ind -= 1
@@ -1599,6 +1807,8 @@ class Gen:
                     self.fnrefs.append(n)
                 return "kx_fn_ref(&k_fn_%s)" % n, DYN
             return self.vname(n, e[2]), self.vtype(n)
+        if k == "field":
+            return self.gen_field(e)
         if k == "lambda":
             return self.gen_lambda(e)
         if k == "bin":
@@ -1637,7 +1847,8 @@ class Gen:
         if k == "index":
             co, to = self.gen(e[1])
             ci, ti = self.gen(e[2])
-            return "kx_index(%s, %s, %d)" % (self.as_dyn(co, to, e[3]), self.as_dyn(ci, ti, e[3]), e[3]), DYN
+            return ("kx_index(%s, %s, %d)" % (self.as_dyn(co, to, e[3]), self.as_dyn(ci, ti, e[3]), e[3]),
+                    list_elem(to))
         if k == "slice":
             co, to = self.gen(e[1])
             ca, ta = self.gen(e[2])
@@ -1695,6 +1906,14 @@ class Gen:
             c, t = self.gen(a)
             args.append(c)
             types.append(t)
+        if name in self.ck.structs:
+            fields = self.ck.structs[name]
+            if len(args) != len(fields):
+                raise KyreError("%s takes %d value%s, you gave %d"
+                                % (name, len(fields), "" if len(fields) == 1 else "s", len(args)),
+                                line, self.prog.main_file)
+            vals = [self.coerce(args[i], types[i], ft, line) for i, (_fnm, ft) in enumerate(fields)]
+            return "c_%s(%s)" % (name, ", ".join(vals)), "obj:" + name
         if name in self.ck.fns:
             fn = self.ck.fns[name]
             want = [t if t else (self.ck.psig[name][i] if i < len(self.ck.psig[name]) else DYN)
@@ -1831,8 +2050,9 @@ class Gen:
         self.bounds.update(walk_bounds(self.prog.top)[0])
         self.line('#include "kyrert.h"')
         self.line("")
+        self.gen_structs()
         for g, t in self.ck.gtypes.items():
-            self.line("static %s g_%s;" % (CTYPE[t], g))
+            self.line("static %s g_%s;" % (ctype(t), g))
         if self.ck.gtypes:
             self.line("")
         for name, f in self.ck.fns.items():
@@ -1840,8 +2060,8 @@ class Gen:
             ps = []
             for i, (pn, pt) in enumerate(f[2]):
                 t = pt if pt else (self.ck.psig[name][i] if i < len(self.ck.psig[name]) else DYN)
-                ps.append("%s v_%s" % (CTYPE[t or DYN], pn))
-            self.line("static %s u_%s(%s);" % (CTYPE[rt], name, ", ".join(ps)))
+                ps.append("%s v_%s" % (ctype(t or DYN), pn))
+            self.line("static %s u_%s(%s);" % (ctype(rt), name, ", ".join(ps)))
         if self.ck.fns:
             self.line("")
         for name, f in self.ck.fns.items():
@@ -1979,13 +2199,13 @@ class Gen:
         ps = []
         for i, (pn, pt) in enumerate(f[2]):
             t = pt if pt else (cur.psig[name][i] if i < len(cur.psig[name]) else DYN)
-            ps.append("%s v_%s" % (CTYPE[t or DYN], pn))
-        self.line("static %s u_%s(%s) {" % (CTYPE[rt], name, ", ".join(ps)))
+            ps.append("%s v_%s" % (ctype(t or DYN), pn))
+        self.line("static %s u_%s(%s) {" % (ctype(rt), name, ", ".join(ps)))
         self.ind += 1
         for k, t in locals_t.items():
-            self.line("%s v_%s = %s;" % (CTYPE[t], k, ZERO[t]))
+            self.line("%s v_%s = %s;" % (ctype(t), k, zero(t)))
         self.gen_body_tail(f[3], rt)
-        self.line("return %s;" % ZERO[rt])
+        self.line("return %s;" % zero(rt))
         self.ind -= 1
         self.line("}")
 
@@ -2016,12 +2236,12 @@ class Gen:
             if s[2]:
                 self.gen_body_tail(s[2], rt)
             else:
-                self.line("return %s;" % ZERO[rt])
+                self.line("return %s;" % zero(rt))
             self.ind -= 1
             self.line("}")
             return
         self.gen_stmt(s)
-        self.line("return %s;" % ZERO[rt])
+        self.line("return %s;" % zero(rt))
 
     def gen_main(self):
         self.in_main = True
