@@ -1,0 +1,31 @@
+# wordfreq.kyre: the most used words of a file, with their counts.
+#
+#   kyre run examples/wordfreq.kyre README.md --top 10
+
+f count(text: str) -> map
+  c = {}
+  for w in split(lower(text)) c[w] = (c[w] if has(c, w) else 0) + 1
+  c
+
+f top(c: map, want: int) -> list
+  ks = sort(keys(c))
+  sort(ks, fn (a, b) => c[b] - c[a])
+  ks[0..want]
+
+args = argv()
+path = ""
+want = 10
+i = 0
+while i < len(args)
+  if args[i] == "--top"
+    i += 1
+    want = int(args[i])
+  else path = args[i]
+  i += 1
+
+text = read(path)
+if is_err(text)
+  p "cannot read " + path + ": " + errmsg(text)
+else
+  c = count(text)
+  for w in top(c, want) p c[w], w

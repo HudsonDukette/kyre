@@ -280,6 +280,27 @@ struct, for example points = [Point(1, 2), Point(3, 4)], or push records of one
 struct into it.
 ```
 
+## A block of one statement on one line
+
+`for`, `while` and `if` take one statement after the header, on the same line.
+They nest, so a loop inside a loop with one statement is one line:
+
+```kyre
+s = 0
+for i in 0..4 s += i
+p s                 # 10
+
+for k in 0..2 for i in 0..2 write "{k}{i} "
+p                   # 00 01 10 11
+
+for i in 0..6 if i % 2 == 0 write i
+p                   # 024
+```
+
+A taller body still needs the indented block, and both forms can be mixed in
+one file. The ternary `a if c else b` still works, because the compiler looks
+for the `else` on the same line before it reads an `if` that way.
+
 ## An error as a value
 
 A function can hand back an error instead of stopping the program. `err(msg)`

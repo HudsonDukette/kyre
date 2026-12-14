@@ -4,9 +4,8 @@ f count(limit: int) -> int
     prime = true
     d = 2
     while d * d <= i
-      if i % d == 0
-        prime = false
-        break
+      if i % d == 0 prime = false
+      if not prime break
       d += 1
     if prime hits += 1
   hits

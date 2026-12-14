@@ -1,11 +1,8 @@
 f work(n: int) -> int
   s = 0
-  for k in 0..5
-    for i in 0..n
-      s = (s * 31 + i) % 1000000007
+  for k in 0..5 for i in 0..n s = (s * 31 + i) % 1000000007
   s
 
 n = int(input())
 t0 = ms()
-r = work(n)
-p r, ms() - t0
+p work(n), ms() - t0

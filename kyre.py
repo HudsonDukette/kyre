@@ -20,7 +20,7 @@ import shutil
 import sys
 import subprocess
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RT_DIR = os.path.join(HERE, "rt")
 LIB_DIR = os.path.join(HERE, "lib")
@@ -272,7 +272,7 @@ BUILTIN_NAMES = {
     "type", "ms", "split", "join", "upper", "lower", "trim", "sort",
     "reverse", "push", "pop", "keys", "vals", "has", "del", "sum",
     "min", "max", "abs", "sqrt", "floor", "ceil",     "list", "map", "input",
-    "argv", "args", "argc", "filter", "err", "is_err", "errmsg",
+    "argv", "args", "argc", "filter", "err", "is_err", "errmsg", "read",
 }
 
 
@@ -542,6 +542,10 @@ class Parser:
     def inline_stmt(self):
         tok = self.peek()
         if tok[0] == "kw":
+            # for, while and if can stand on one line, so a nested block of one
+            # statement stays on one line:  for k in 0..5 for i in 0..n s += i
+            if tok[1] in ("for", "while", "if"):
+                return self.stmt()
             if tok[1] == "return":
                 self.next()
                 if self.at("nl") or self.at("eof"):
@@ -577,9 +581,22 @@ class Parser:
         return ("expr", e, line)
 
     # -- expressions
+    def else_ahead(self):
+        """True when an else follows on this line, so a later if is the ternary
+        kind.  x = 1 if c else 2   but   for i in 0..9 if c write i"""
+        j = self.i + 1
+        while j < len(self.t):
+            k, v = self.t[j][0], self.t[j][1]
+            if k in ("nl", "eof", "dedent"):
+                return False
+            if k == "kw" and v == "else":
+                return True
+            j += 1
+        return False
+
     def expr(self):
         e = self.or_expr()
-        if self.at("kw", "if"):
+        if self.at("kw", "if") and self.else_ahead():
             line = self.next()[2]
             c = self.or_expr()
             self.expect("kw", "else")
@@ -844,7 +861,7 @@ BUILTIN_RET = {
     "sqrt": FLT, "floor": INT, "ceil": INT,
     "list": DYN, "map": DYN, "input": DYN, "in": INT, "filter": DYN,
     "argv": DYN, "args": DYN, "argc": INT,
-    "err": DYN, "is_err": BOOL, "errmsg": DYN,
+    "err": DYN, "is_err": BOOL, "errmsg": DYN, "read": DYN,
 }
 
 
@@ -2007,6 +2024,9 @@ class Gen:
         if name == "errmsg":
             need(1)
             return "kx_errmsg(%s)" % d[0], DYN
+        if name == "read":
+            need(1)
+            return "kx_read(%s, %d)" % (d[0], line), DYN
         if name == "ms":
             need(0)
             return "kx_ms()", FLT

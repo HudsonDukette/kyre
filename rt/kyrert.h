@@ -1619,3 +1619,32 @@ KX_HOT KVal kx_errmsg(KVal v) {
   if (v.t != T_ERR) return kx_str("");
   return kx_str(v.u.s.p);
 }
+
+/* ---------- a file as text ---------- */
+
+/* read("book.txt") is the whole file, or an error value when it cannot be
+ * opened, so a program asks is_err(v) instead of stopping. */
+KX_HOT KVal kx_read(KVal path, long long line) {
+  KStr ps = kx_str_of_val(path);
+  FILE *f = fopen(ps.p, "rb");
+  if (!f) return kx_err(kx_concat(2, kx_str("cannot open "), kx_str(ps.p)), line);
+  long long cap = 1 << 16, n = 0;
+  char *buf = (char *)kx_alloc((size_t)cap + 1);
+  for (;;) {
+    if (n == cap) {
+      cap *= 2;
+      char *nb = (char *)kx_alloc((size_t)cap + 1);
+      memcpy(nb, buf, (size_t)n);
+      free(buf);
+      buf = nb;
+    }
+    size_t got = fread(buf + n, 1, (size_t)(cap - n), f);
+    n += (long long)got;
+    if (got == 0) break;
+  }
+  int bad = ferror(f);
+  fclose(f);
+  if (bad) return kx_err(kx_concat(2, kx_str("cannot read "), kx_str(ps.p)), line);
+  buf[n] = 0;
+  return kx_str_take(buf, n);
+}

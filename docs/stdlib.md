@@ -39,6 +39,7 @@ there. The second layer is a file, `lib/std.kyre`, and you load it with
 | `list(...)`, `map()` | list, map | empty, or built from the values |
 | `input()` | string | one line from the keyboard, without the newline |
 | `err(msg)` | an error | a value a function can hand back instead of stopping |
+| `read(path)` | string or error | the whole file as text, or an error when it cannot be opened |
 | `is_err(v)` | bool | is this value an error |
 | `errmsg(v)` | string | the text inside an error, or `""` |
 

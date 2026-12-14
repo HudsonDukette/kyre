@@ -160,6 +160,19 @@ CASES = [
      "[P(x=1, y=1), P(x=2, y=2)]\n"),
     ("struct_type", "struct P\n  x: int\nq = P(1)\np type(q)\n", "P\n"),
 
+    # -- one line blocks: a for, a while or an if with one statement after it
+    ("one_line_for", "s = 0\nfor i in 0..4 s += i\np s\n", "6\n"),
+    ("one_line_while", "n = 3\nwhile n > 0 n -= 1\np n\n", "0\n"),
+    ("one_line_nested_for", 'for k in 0..2 for i in 0..2 write "{k}{i} "\np\n',
+     "00 01 10 11 \n"),
+    ("one_line_for_if", "for i in 0..5 if i % 2 == 0 write i\np\n", "024\n"),
+    ("one_line_if_else", 'n = 4\nif n > 3 p "big"\nelse p "small"\n', "big\n"),
+    ("ternary_after_blocks", 'x = 5\np "big" if x > 3 else "small"\np 1 if false else 2\n',
+     "big\n2\n"),
+    # -- files and errors
+    ("read_missing_is_error", 'v = read("no-such-file.txt")\np is_err(v), type(v)\n',
+     "true error\n"),
+
     # -- a field read on a record that lives in a list
     ("struct_loop_field", "struct P\n  x: int\n  y: int\nl = [P(1, 2), P(3, 4)]\ns = 0\nfor q in l\n  s += q.x\np s\n",
      "4\n"),

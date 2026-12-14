@@ -4,7 +4,7 @@ A small, fast programming language built for code written by AI.
 
 By **Hudson Dukette**.
 
-Version 0.9.0. Docs: https://kyre-docs-pmeatg.freebuff.site
+Version 0.10.0. Docs: https://kyre-docs-pmeatg.freebuff.site
 
 Kyre aims at three things:
 
@@ -73,10 +73,10 @@ opt-level=3 -C target-cpu=native`.
 
 | task | Kyre | Python | Rust | Kyre vs Python | Kyre vs Rust |
 |---|---|---|---|---|---|
-| loop, 5M hash rounds | 16.6 ms | 346.3 ms | 16.5 ms | 20.8x faster | level |
-| fib(30) | 1.33 ms | 78.8 ms | 1.96 ms | 59.2x faster | 1.47x faster |
-| sieve to 1,000,000 | 95.4 ms | 3742 ms | 97.6 ms | 39.2x faster | level |
-| word count | 0.060 ms | 0.304 ms | 0.054 ms | 5.1x faster | 1.11x slower |
+| loop, 5M hash rounds | 21.3 ms | 400.5 ms | 17.8 ms | 18.8x faster | 1.20x slower |
+| fib(30) | 1.20 ms | 103.7 ms | 2.06 ms | 86.4x faster | 1.71x faster |
+| sieve to 1,000,000 | 128.4 ms | 4480 ms | 147.2 ms | 34.9x faster | 1.15x faster |
+| word count | 0.048 ms | 0.333 ms | 0.049 ms | 6.9x faster | level |
 
 Kyre is faster than Python on all four tasks, faster than Rust on `fib` and the
 sieve, and level with Rust on the counting loop. The machine moves by 10 to 25
@@ -91,37 +91,54 @@ comment, and the characters with the spaces taken out:
 
 | task | Kyre lines | Kyre chars | Python lines | Python chars | Rust lines | Rust chars |
 |---|---|---|---|---|---|---|
-| loop | 10 | 102 | 11 | 174 | 20 | 362 |
+| loop | 7 | 99 | 11 | 174 | 20 | 362 |
 | fib | 6 | 71 | 8 | 134 | 12 | 173 |
-| sieve | 15 | 145 | 17 | 217 | 24 | 285 |
-| word count | 12 | 191 | 13 | 242 | 19 | 410 |
-| **all four** | **43** | **509** | **49** | **767** | **75** | **1230** |
+| sieve | 14 | 155 | 17 | 217 | 24 | 285 |
+| word count | 9 | 191 | 13 | 242 | 19 | 410 |
+| **all four** | **36** | **516** | **49** | **767** | **75** | **1230** |
 
-Against Python: 12 % fewer lines and 34 % fewer characters. Against Rust:
-43 % fewer lines and 59 % fewer characters.
+Against Python: 26.5 % fewer lines and 32.7 % fewer characters. Against Rust:
+52.0 % fewer lines and 58.0 % fewer characters.
 
-The goal is 30 % shorter than Python. In characters Kyre is there, at 34 %. In
-lines it is not, at 12 %. A small program is one line per idea in both
-languages, so there is little to take out. The worst case is word counting, at
-79 % of Python's characters: the map update and the two calls around it take as
-many words in Kyre as in Python. The table above is every line of
-`bench/*.kyre`, `bench/*.py` and `bench/*.rs`, counted by one script.
+The goal is 30 % shorter than Python. In lines Kyre is at 26.5 %, so the goal is
+not reached. In characters it is at 32.7 %, so it is reached.
 
-Cold build time, `kyre build` against `rustc`, best of 5: Kyre 368.7 / 287.7 /
-324.5 / 616.5 ms with clang (259.6 / 275.4 / 239.4 / 559.1 with gcc), Rust
-129.6 / 67.4 / 58.9 / 264.9 ms. Kyre compiles slower because it writes C first.
+Where the lines still go: the sieve, at 14 lines against 17, because the trial
+division needs a flag, a divisor and a break. `fib` and the word count are at
+25 % and 31 %. The counting loop is at 36 %: three lines of body in Kyre against
+six in Python.
 
 ## In this repo
 
 | path | what it is |
 |---|---|
 | `kyre`, `duk` | the commands (`duk` is the old short name, same compiler) |
-| `kyre.py` | the whole compiler: 2,518 lines |
-| `rt/kyrert.h` | the C runtime every program uses: 1,621 lines |
+| `kyre.py` | the whole compiler: 2,538 lines |
+| `rt/kyrert.h` | the C runtime every program uses: 1,650 lines |
 | `lib/std.kyre` | the standard library, written in Kyre |
 | `docs/` | the manual: install, first program, syntax, library, comparison |
 | `bench/` | the same four tasks in Kyre, Python and Rust, and `run.py` |
-| `tests/` | 192 tests, run with `kyre test` |
+| `tests/` | 199 tests, run with `kyre test` |
+| `examples/` | a Markov text generator and a word-frequency CLI, in Kyre and in Python |
+
+## New in 0.10.0
+
+- **A block of one statement stays on one line.** `for`, `while` and `if` take
+  a statement after the header, and they nest, so a double loop over one
+  statement is one line:
+
+```kyre
+s = 0
+for k in 0..5 for i in 0..n s = (s * 31 + i) % 1000000007
+for i in 0..10 if i % 2 == 0 write i
+```
+- **`read(path)`** gives the whole file as text, or an error value when it
+  cannot be opened, so a program asks `is_err(v)` instead of stopping.
+- **Two real programs in `examples/`**: a Markov text generator and a
+  word-frequency CLI with `--top N`. Both read a 495,720 byte file 3.8x and
+  6.5x faster than the same program in Python. See
+  [docs/examples.md](docs/examples.md).
+- 199 tests, run with `kyre test`.
 
 ## New in 0.9.0
 
@@ -235,8 +252,9 @@ kyre: runtime error at hello.kyre line 3: cannot add a function and a number
 
 ## Roadmap
 
-1. Memory is never freed today: add an arena or a collector.
-2. A module cannot keep its own top-level values.
+1. A map key that is a number comes back from `keys()` as text, because the
+   table keeps the bytes of every key. Sorting such keys sorts text.
+2. Memory is never freed today: add an arena or a collector.
 3. `for q in points` needs the compiler to see the kind of the list. A list
    handed back by a function that has no annotation still stops at the field
    read.

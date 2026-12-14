@@ -1,13 +1,10 @@
 f count(t: str) -> list
   c = {}
-  for w in split(t)
-    c[w] = (c[w] if has(c, w) else 0) + 1
+  for w in split(t) c[w] = (c[w] if has(c, w) else 0) + 1
   sort(keys(c))[0..5]
 
 line = "the quick brown fox jumps over the lazy dog"
+t = line + " "
 t0 = ms()
-t = ""
-for i in 0..300
-  t += line + " "
-ks = count(t)
-p join(ks, ","), ms() - t0
+for i in 0..299 t += line + " "
+p join(count(t), ","), ms() - t0

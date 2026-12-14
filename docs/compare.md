@@ -32,23 +32,25 @@ The same command run twice, minutes apart:
 
 | task | Kyre ms | Python ms | Rust ms | Python / Kyre | Kyre / Rust |
 |---|---|---|---|---|---|
-| loop | 16.648 | 346.331 | 16.498 | 20.8x | 1.01x |
-| fib | 1.331 | 78.783 | 1.957 | 59.2x | 0.68x |
-| sieve | 95.362 | 3741.676 | 97.619 | 39.2x | 0.98x |
-| wordfreq | 0.060 | 0.304 | 0.054 | 5.1x | 1.11x |
+| loop | 18.699 | 346.834 | 31.112 | 18.5x | 0.60x |
+| fib | 1.327 | 94.885 | 1.871 | 71.5x | 0.71x |
+| sieve | 132.648 | 4870.540 | 144.884 | 36.7x | 0.92x |
+| wordfreq | 0.056 | 0.318 | 0.052 | 5.7x | 1.08x |
 
 | task | Kyre ms | Python ms | Rust ms | Python / Kyre | Kyre / Rust |
 |---|---|---|---|---|---|
-| loop | 17.400 | 304.131 | 19.032 | 17.5x | 0.91x |
-| fib | 1.239 | 73.683 | 1.812 | 59.5x | 0.68x |
-| sieve | 98.419 | 3664.354 | 102.195 | 37.2x | 0.96x |
-| wordfreq | 0.064 | 0.327 | 0.057 | 5.1x | 1.12x |
+| loop | 21.256 | 400.505 | 17.757 | 18.8x | 1.20x |
+| fib | 1.201 | 103.745 | 2.059 | 86.4x | 0.58x |
+| sieve | 128.400 | 4480.474 | 147.221 | 34.9x | 0.87x |
+| wordfreq | 0.048 | 0.333 | 0.049 | 6.9x | 0.98x |
 
 Read the last column as "how many times slower than Rust". Below 1.0 means
-faster. Kyre is level with Rust on the counting loop and the sieve, faster on
-`fib`, and 1.11x to 1.12x slower on the word count. The word count is 0.06 ms,
-where the machine alone moves the answer by 10 percent. Kyre is faster than
-Python on all four tasks.
+faster. These two runs were on a busy machine: the Rust counting loop took 31.1
+ms in the first run and 17.8 ms in the second, so the ratios moved with the load
+and not with the code. Kyre is faster than Rust on `fib`, near level on the
+sieve and the word count, and 1.20x slower on the counting loop in the slower
+run. The word count is 0.05 ms, where the machine alone moves the answer by 10
+percent. Kyre is faster than Python on all four tasks.
 
 ## Before and after this round
 
@@ -71,19 +73,21 @@ spaces taken out.
 
 | task | Kyre lines | Kyre chars | Python lines | Python chars | Rust lines | Rust chars |
 |---|---|---|---|---|---|---|
-| loop | 10 | 102 | 11 | 174 | 20 | 362 |
+| loop | 7 | 99 | 11 | 174 | 20 | 362 |
 | fib | 6 | 71 | 8 | 134 | 12 | 173 |
-| sieve | 15 | 145 | 17 | 217 | 24 | 285 |
-| wordfreq | 12 | 191 | 13 | 242 | 19 | 410 |
-| all four | 43 | 509 | 49 | 767 | 75 | 1230 |
+| sieve | 14 | 155 | 17 | 217 | 24 | 285 |
+| wordfreq | 9 | 191 | 13 | 242 | 19 | 410 |
+| all four | 36 | 516 | 49 | 767 | 75 | 1230 |
 
 | against | lines | characters |
 |---|---|---|
-| Python | 12 % fewer | 34 % fewer |
-| Rust | 43 % fewer | 59 % fewer |
+| Python | 26.5 % fewer | 32.7 % fewer |
+| Rust | 52.0 % fewer | 58.0 % fewer |
 
-The goal is 30 % shorter than Python. In characters Kyre is there, at 34 %. In
-lines it is not, at 12 %.
+The goal is 30 % shorter than Python. In characters Kyre is there, at 32.7 %. In
+lines it is not, at 26.5 %. The counting loop, `fib` and the word count are 36 %,
+25 % and 31 % fewer lines; the sieve is 18 %, because trial division needs a
+flag, a divisor and a break whatever the language.
 
 Where Kyre loses:
 

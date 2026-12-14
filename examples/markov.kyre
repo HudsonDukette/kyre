@@ -1,0 +1,47 @@
+# markov.kyre: read a file, learn which word follows which pair of words, and
+# write new text from those chains.
+#
+#   kyre run examples/markov.kyre README.md 120
+#
+# The chains live in a map. The key is two words; the value is the list of
+# words that came after them in the file.
+
+f pair(a: str, b: str) -> str
+  a + " " + b
+
+f build(words: list) -> map
+  chain = {}
+  m = len(words) - 2
+  for i in 0..m
+    k = pair(words[i], words[i + 1])
+    if has(chain, k) push(chain[k], words[i + 2])
+    else chain[k] = [words[i + 2]]
+  chain
+
+f talk(chain: map, words: list, want: int) -> str
+  a = words[0]
+  b = words[1]
+  out = pair(a, b)
+  seed = 7
+  for i in 0..want
+    k = pair(a, b)
+    if not has(chain, k) break
+    nxt = chain[k][seed % len(chain[k])]
+    out += " " + nxt
+    a = b
+    b = nxt
+    seed = (seed * 1103515245 + 12345) % 2147483648
+  out
+
+args = argv()
+if not args
+  p "use: kyre run examples/markov.kyre FILE [words]"
+else
+  text = read(args[0])
+  want = 120
+  if len(args) > 1 want = int(args[1])
+  if is_err(text)
+    p "cannot read " + args[0] + ": " + errmsg(text)
+  else
+    words = split(text)
+    p talk(build(words), words, want)
