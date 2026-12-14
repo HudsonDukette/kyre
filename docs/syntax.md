@@ -200,12 +200,39 @@ outside.
 A function value is a value like any other: `type(f)` is `fn`, `p f` prints
 `<fn>`, and `len(f)` is 0.
 
+## map and filter
+
+`map(l, f)` makes a new list with one result for each value in `l`. `filter(l,
+f)` makes a new list of the values the function says yes to. Neither one
+changes the list you give it.
+
+```kyre
+l = [1, 2, 3, 4]
+p map(l, fn (x) => x * 10)
+p filter(l, fn (x) => x % 2 == 0)
+```
+
+```
+[10, 20, 30, 40]
+[2, 4]
+```
+
+They join up, so the result of one goes into the next:
+
+```kyre
+p map(filter(l, fn (x) => x > 1), fn (x) => x * 3)
+```
+
+`map(a, b)` with two values that are not a list and a function still makes a
+map with one key, as it always has.
+
 ## Built-in functions
 
 `p`, `write`, `len`, `str`, `int`, `num`, `type`, `ms`, `split`, `join`,
 `upper`, `lower`, `trim`, `sort`, `reverse`, `push`, `pop`, `keys`, `vals`,
 `has`, `del`, `sum`, `min`, `max`, `abs`, `sqrt`, `floor`, `ceil`, `list`,
-`map`, `input`, `argv`, `argc`. See the [standard library page](stdlib.md).
+`map`, `filter`, `input`, `argv`, `argc`. See the
+[standard library page](stdlib.md).
 
 ## Errors
 

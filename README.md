@@ -4,7 +4,7 @@ A small, fast programming language built for code written by AI.
 
 By **Hudson Dukette**.
 
-Version 0.5.0. Docs: https://kyre-docs-pmeatg.freebuff.site
+Version 0.6.0. Docs: https://kyre-docs-pmeatg.freebuff.site
 
 Kyre aims at three things:
 
@@ -73,16 +73,17 @@ opt-level=3 -C target-cpu=native`.
 
 | task | Kyre | Python | Rust | Kyre vs Python | Kyre vs Rust |
 |---|---|---|---|---|---|
-| loop, 5M hash rounds | 18.7 ms | 378.5 ms | 16.5 ms | 20.3x faster | 1.13x slower |
-| fib(30) | 1.20 ms | 80.0 ms | 1.88 ms | 66.8x faster | 1.57x faster |
-| sieve to 1,000,000 | 99.5 ms | 3615 ms | 95.6 ms | 36.3x faster | 1.04x slower |
-| word count | 0.057 ms | 0.306 ms | 0.049 ms | 5.4x faster | 1.16x slower |
+| loop, 5M hash rounds | 16.6 ms | 292.5 ms | 16.6 ms | 17.6x faster | level |
+| fib(30) | 1.32 ms | 90.3 ms | 1.86 ms | 68.3x faster | 1.41x faster |
+| sieve to 1,000,000 | 97.2 ms | 3450 ms | 95.4 ms | 35.5x faster | 1.02x slower |
+| word count | 0.056 ms | 0.283 ms | 0.051 ms | 5.1x faster | 1.10x slower |
 
-Kyre is faster than Python on all four tasks. `fib` went from 1.78 ms to
-1.20 ms this round because a program with recursion is now built with gcc. The
-counting loop is the one task still clearly behind Rust, and the reason is
-written down in [docs/compare.md](docs/compare.md) together with the two
-measurements that decided it.
+Kyre is faster than Python on all four tasks, faster than Rust on `fib`, and
+level with Rust on the counting loop, which was 1.13x behind before this round.
+The loop is level because the compiler now proves when a `%` cannot have a
+negative left side and leaves the sign fixup out. The full tables, the
+measurement that found the sieve drift was machine noise, and the commands are
+in [docs/compare.md](docs/compare.md).
 
 Source size for the same four tasks: Kyre 777 characters, Python 1153
 characters. That is **32.6 % shorter**.
@@ -99,37 +100,39 @@ Cold build time, `kyre build` against `rustc`, best of 5: Kyre 368.7 / 287.7 /
 | path | what it is |
 |---|---|
 | `kyre`, `duk` | the commands (`duk` is the old short name, same compiler) |
-| `kyre.py` | the whole compiler: 2,040 lines |
-| `rt/kyrert.h` | the C runtime every program uses: 1,434 lines |
+| `kyre.py` | the whole compiler: 2,204 lines |
+| `rt/kyrert.h` | the C runtime every program uses: 1,475 lines |
 | `lib/std.kyre` | the standard library, written in Kyre |
 | `docs/` | the manual: install, first program, syntax, library, comparison |
 | `bench/` | the same four tasks in Kyre, Python and Rust, and `run.py` |
-| `tests/` | 140 tests, run with `kyre test` |
+| `tests/` | 154 tests, run with `kyre test` |
 
-## New in 0.5.0
+## New in 0.6.0
 
-- **Function values.** `fn (x) => x * 2` is a value you can hold, pass and put
-  in a list, and `sort(l, fn (a, b) => a - b)` sorts with your own order.
+- **The counting loop caught Rust.** The compiler now works out a lowest value
+  for each name as it walks a function. When a `%` or a `//` has a left side that
+  cannot be negative and a right side that cannot be under one, it writes the
+  plain C operator, with no sign fixup and no zero check. The loop went from
+  18.672 ms to 16.623 ms. `python3 bench/run.py`.
+- **`map` and `filter` over a list, with a function value.**
 
 ```kyre
-f make(n)
-  fn (x) => x + n
-
-add = make(10)
-p add(5)
+l = [1, 2, 3, 4]
+p map(l, fn (x) => x * 10)          # [10, 20, 30, 40]
+p filter(l, fn (x) => x % 2 == 0)   # [2, 4]
 ```
 
-- A function value keeps a copy of the values it reads, taken when it was made.
-  A million of them, each with one value along, took 62 ms.
-- `kyre` picks the C compiler per program: recursion goes to gcc, the rest to
-  clang. `fib` is 1.78 ms to 1.20 ms.
-- Small hot runtime functions are marked for inlining, which took the word
-  count from 0.062 ms to 0.057 ms.
+- `map(l, f)` gives a new list, `filter(l, f)` gives the values the function
+  says yes to. Neither changes the list you pass in. `map("a", 1)` still makes
+  a map with one key, as before.
+- The sieve is level with Rust. The 92.6 to 99.5 ms drift in the last round was
+  machine noise: ten rounds of the same binary spread from 99.2 to 125.2 ms,
+  and Rust spread from 98.7 to 157.2 ms.
+- 154 tests, run with `kyre test`.
 
 ## Roadmap
 
-1. Prove the left side of `%` is not negative, so the counting loop needs no
-   fixup and matches Rust.
+1. A name that holds a function made with `f` cannot be passed as a value yet.
 2. Memory is never freed today: add an arena or a collector.
 3. An arena for function values, so making one is cheaper than two heap blocks.
 

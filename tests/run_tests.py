@@ -118,6 +118,24 @@ CASES = [
     ("lambda_type", 'sq = fn (x) => x\np type(sq), sq\n', "fn <fn>\n"),
     ("lambda_in_list", "l = [fn (x) => x + 1, fn (x) => x * 2]\np l[0](5), l[1](5)\n", "6 10\n"),
 
+    # -- map and filter over a list
+    ("map_fn", "l = [1, 2, 3]\np map(l, fn (x) => x * 2)\n", "[2, 4, 6]\n"),
+    ("map_fn_capture", "n = 5\nl = [1, 2]\np map(l, fn (x) => x + n)\n", "[6, 7]\n"),
+    ("map_fn_keeps_input", "l = [1, 2]\nm = map(l, fn (x) => x * 2)\np l, m\n", "[1, 2] [2, 4]\n"),
+    ("map_fn_empty", "p map([], fn (x) => x)\n", "[]\n"),
+    ("map_pair_still", 'p map("a", 1)\n', "{a: 1}\n"),
+    ("filter_fn", "l = [1, 2, 3, 4]\np filter(l, fn (x) => x % 2 == 0)\n", "[2, 4]\n"),
+    ("filter_none", "p filter([1, 2], fn (x) => x > 5)\n", "[]\n"),
+    ("filter_keeps_input", "l = [1, 2, 3]\nodd = filter(l, fn (x) => x % 2 == 1)\np l, odd\n", "[1, 2, 3] [1, 3]\n"),
+    ("map_filter_chain", "l = 1..5\np map(filter(l, fn (x) => x > 1), fn (x) => x * 3)\n", "[6, 9, 12]\n"),
+    ("map_filter_words", 'w = split("a bb ccc")\np filter(w, fn (s) => len(s) > 1), map(w, fn (s) => upper(s))\n',
+     '["bb", "ccc"] ["A", "BB", "CCC"]\n'),
+
+    # -- the very smallest sign proofs
+    ("mod_negative_var", "a = 0 - 5\np a % 3, a // 2\n", "1 -3\n"),
+    ("mod_positive_loop", "s = 0\nfor i in 0..4\n  s = (s * 31 + i) % 1000000007\np s\n", "1026\n"),
+    ("mod_negative_divisor", "a = 5\nb = 0 - 2\np a % b, a // b\n", "-1 -3\n"),
+
     # -- control flow
     ("if_elif_else", 'f g(n)\n  if n < 0\n    "neg"\n  elif n == 0\n    "zero"\n  else\n    "pos"\np g(-1), g(0), g(5)\n', "neg zero pos\n"),
     ("inline_if", "f big(n)\n  if n > 10 return \"big\"\n  \"small\"\np big(20), big(2)\n", "big small\n"),
@@ -226,6 +244,7 @@ RUN_CASES = [
     ("run_div_zero", "x = 0\np 1 / x\n", "division by zero", 2),
     ("run_index", "l = [1]\np l[5]\n", "out of range", 2),
     ("run_not_a_list", "p len(5)\n", "", 1),
+    ("run_filter_not_fn", "p filter([1], 3)\n", "must be a function", 1),
 ]
 
 ARG_CASES = [

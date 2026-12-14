@@ -1017,6 +1017,47 @@ static KVal kx_sort_by(KVal lst, KVal cmp, long long line) {
   return lst;
 }
 
+/* map(l, fn (x) => ...): a new list, one result for each value. */
+KX_HOT KVal kx_list_map(KVal lst, KVal fn, long long line) {
+  if (lst.t != T_LIST) kx_die(line, "map needs a list");
+  if (fn.t != T_FN) kx_die(line, "the second value of map must be a function");
+  long long n = lst.u.l->n;
+  KList *out = kx_list_new();
+  out->n = 0;
+  out->cap = n ? n : 1;   /* room for every result, so no growth inside */
+  out->a = (KVal *)kx_realloc(out->a, (size_t)out->cap * sizeof(KVal));
+  KVal one[1];
+  for (long long i = 0; i < n; i++) {
+    one[0] = lst.u.l->a[i];
+    kx_list_push(out, fn.u.f->call(fn.u.f, 1, one));
+  }
+  return kx_list_val(out);
+}
+
+/* filter(l, fn (x) => ...): a new list of the values the function says yes to. */
+KX_HOT KVal kx_list_filter(KVal lst, KVal fn, long long line) {
+  if (lst.t != T_LIST) kx_die(line, "filter needs a list");
+  if (fn.t != T_FN) kx_die(line, "the second value of filter must be a function");
+  long long n = lst.u.l->n;
+  KList *out = kx_list_new();
+  out->n = 0;
+  KVal one[1];
+  for (long long i = 0; i < n; i++) {
+    one[0] = lst.u.l->a[i];
+    if (kx_truth(fn.u.f->call(fn.u.f, 1, one))) kx_list_push(out, one[0]);
+  }
+  return kx_list_val(out);
+}
+
+/* map(a, b) with a function as b is the list map above; otherwise it is a map
+   with one key and one value, which is what map has always done. */
+KX_HOT KVal kx_map2(KVal a, KVal b, long long line) {
+  if (b.t == T_FN) return kx_list_map(a, b, line);
+  KMap *m = kx_map_new();
+  kx_map_set(m, a, b);
+  return kx_map_val(m);
+}
+
 static KVal kx_sort(KVal lst, long long line) {
   if (lst.t != T_LIST) kx_die(line, "sort needs a list");
   qsort(lst.u.l->a, (size_t)lst.u.l->n, sizeof(KVal), kx_cmp_qsort);

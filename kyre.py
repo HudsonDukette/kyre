@@ -19,7 +19,7 @@ import shutil
 import sys
 import subprocess
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RT_DIR = os.path.join(HERE, "rt")
 LIB_DIR = os.path.join(HERE, "lib")
@@ -270,7 +270,7 @@ BUILTIN_NAMES = {
     "type", "ms", "split", "join", "upper", "lower", "trim", "sort",
     "reverse", "push", "pop", "keys", "vals", "has", "del", "sum",
     "min", "max", "abs", "sqrt", "floor", "ceil", "list", "map", "input",
-    "argv", "args", "argc",
+    "argv", "args", "argc", "filter",
 }
 
 
@@ -776,7 +776,7 @@ BUILTIN_RET = {
     "keys": DYN, "vals": DYN, "has": BOOL, "del": DYN,
     "sum": DYN, "min": DYN, "max": DYN, "abs": DYN,
     "sqrt": FLT, "floor": INT, "ceil": INT,
-    "list": DYN, "map": DYN, "input": DYN, "in": INT,
+    "list": DYN, "map": DYN, "input": DYN, "in": INT, "filter": DYN,
     "argv": DYN, "args": DYN, "argc": INT,
 }
 
@@ -1113,6 +1113,151 @@ CTYPE = {INT: "long long", FLT: "double", BOOL: "long long", DYN: "KVal"}
 ZERO = {INT: "0", FLT: "0.0", BOOL: "0", DYN: "kx_nil()"}
 
 
+# ------------------------------------------------------------ range analysis
+# A small proof that keeps the sign fixup off the hot path. Kyre's `%` and
+# `//` follow the sign of the right side, as Python's do, so the C code needs a
+# fixup after them. When the left side is proved to be zero or more and the
+# right side is proved to be one or more, C's own operator gives the same
+# answer, so the compiler writes the plain operator with no fixup and no zero
+# check.
+#
+# The proof reads a lowest value for an expression. It holds while values stay
+# inside a 64-bit signed integer, which is what a program without overflow
+# does; a sum or a product that could wrap is not proved.
+
+INT64_MAX = (1 << 63) - 1
+INT64_MIN = -(1 << 63)
+
+
+def lo_bound(e, lo):
+    """A value e can never be less than, or None when there is no proof."""
+    k = e[0]
+    if k == "num":
+        return e[1] if not e[2] else None
+    if k == "name":
+        return lo.get(e[1])
+    if k == "bin":
+        op = e[1]
+        if op == "+":
+            a = lo_bound(e[2], lo)
+            b = lo_bound(e[3], lo)
+            if a is None or b is None:
+                return None
+            s = a + b
+            return s if INT64_MIN <= s <= INT64_MAX else None
+        if op == "*":
+            a = lo_bound(e[2], lo)
+            b = lo_bound(e[3], lo)
+            if a is None or b is None or a < 0 or b < 0:
+                return None
+            p = a * b
+            return p if p <= INT64_MAX else None
+        if op == "%":
+            # a floored modulo by a positive number keeps the sign of the
+            # right side, so the answer is never less than zero
+            d = e[3]
+            if d[0] == "num" and not d[2] and d[1] > 0:
+                return 0
+            b = lo_bound(d, lo)
+            return 0 if b is not None and b >= 1 else None
+        if op == "//":
+            a = lo_bound(e[2], lo)
+            b = lo_bound(e[3], lo)
+            if a is not None and a >= 0 and b is not None and b >= 1:
+                return 0
+            return None
+        return None
+    if k == "call" and e[1] == "len":
+        return 0
+    return None
+
+
+def assigned_in(body):
+    """Every name the code in body may give a new value to."""
+    out = set()
+
+    def walk(b):
+        for s in b:
+            k = s[0]
+            if k == "assign" and s[1][0] == "name":
+                out.add(s[1][1])
+            elif k == "if":
+                for _c, bb in s[1]:
+                    walk(bb)
+                if s[2]:
+                    walk(s[2])
+            elif k == "while":
+                walk(s[2])
+            elif k == "for":
+                out.add(s[1])
+                walk(s[3])
+
+    walk(body)
+    return out
+
+
+def keep_bound(entry, end):
+    """The bound a name keeps across a loop: the entry bound if the end of the
+    body still holds it, else None."""
+    if entry is None or end is None:
+        return None
+    return entry if end >= entry else None
+
+
+def walk_bounds(body, lo=None):
+    """For each statement in body: the lowest values known just before it runs,
+    and the lowest values known after the whole body."""
+    lo = dict(lo or {})
+    states = {}
+    for s in body:
+        states[id(s)] = dict(lo)
+        k = s[0]
+        if k == "assign" and s[1][0] == "name":
+            name, op = s[1][1], s[2]
+            nxt = dict(lo)
+            if op == "=":
+                nxt[name] = lo_bound(s[3], lo)
+            elif op == "+=":
+                a = lo.get(name)
+                b = lo_bound(s[3], lo)
+                nxt[name] = None if a is None or b is None else a + b
+            else:
+                nxt[name] = None
+            lo = nxt
+        elif k == "if":
+            branches = [b for _c, b in s[1]] + ([s[2]] if s[2] else [])
+            for b in branches:
+                states.update(walk_bounds(b, lo)[0])
+            nxt = dict(lo)
+            for b in branches:
+                for n in assigned_in(b):
+                    nxt[n] = None
+            lo = nxt
+        elif k == "while":
+            states.update(walk_bounds(s[2], lo)[0])
+            nxt = dict(lo)
+            for n in assigned_in(s[2]):
+                nxt[n] = None
+            lo = nxt
+        elif k == "for":
+            start = s[2]
+            entry = dict(lo)
+            entry[s[1]] = (lo_bound(start[1], lo) if start[0] == "range"
+                           else None)
+            cur = dict(entry)
+            sub, after = walk_bounds(s[3], cur)
+            for _ in range(6):
+                nxt = {n: keep_bound(cur[n], after.get(n)) for n in cur}
+                if nxt == cur:
+                    break
+                cur = nxt
+                sub, after = walk_bounds(s[3], cur)
+            states.update(sub)
+            lo = dict(cur)
+            lo[s[1]] = None
+    return states, lo
+
+
 class Gen:
     def __init__(self, prog, checker):
         self.prog = prog
@@ -1126,6 +1271,8 @@ class Gen:
         self.lams = []          # function values found while writing the code
         self.lam_caps = {}      # name -> place in the values it took along
         self.lam_ctype = {}
+        self.bounds = {}        # statement -> lowest values known there
+        self.lo = {}            # lowest values known at the statement in hand
 
     # -- output
     def line(self, s=""):
@@ -1257,6 +1404,7 @@ class Gen:
         self.ind -= 1
 
     def gen_stmt(self, s):
+        self.lo = self.bounds.get(id(s), {})
         k = s[0]
         if k == "expr":
             c, t = self.gen(s[1])
@@ -1445,6 +1593,13 @@ class Gen:
         if k == "bin":
             ca, ta = self.gen(e[2])
             cb, tb = self.gen(e[3])
+            if e[1] in ("%", "//") and ta == INT and tb == INT:
+                a = lo_bound(e[2], self.lo)
+                b = lo_bound(e[3], self.lo)
+                if a is not None and a >= 0 and b is not None and b >= 1:
+                    # the fixup can never fire, so leave it out
+                    op = "%" if e[1] == "%" else "/"
+                    return "((%s) %s (%s))" % (ca, op, cb), INT
             return self.arith(e[1], ca, ta, cb, tb, e[4])
         if k == "neg":
             c, t = self.gen(e[1])
@@ -1646,6 +1801,12 @@ class Gen:
             return "kx_ceil_i(%s, %d)" % (d[0], line), INT
         if name == "list":
             return "kx_list_of(%d, %s)" % (len(d), ", ".join(d) if d else ""), DYN
+        if name == "map" and len(d) == 2:
+            # a map with one key and one value, unless the second value is a
+            # function: then it is a list and its results
+            return "kx_map2(%s, %s, %d)" % (d[0], d[1], line), DYN
+        if name == "filter" and len(d) == 2:
+            return "kx_list_filter(%s, %s, %d)" % (d[0], d[1], line), DYN
         if name == "map":
             return "kx_map_of(%d, %s)" % (len(d), ", ".join(d) if d else ""), DYN
         if name == "input":
@@ -1654,6 +1815,9 @@ class Gen:
 
     # -- whole program
     def run(self):
+        for _name, f in self.ck.fns.items():
+            self.bounds.update(walk_bounds(f[3])[0])
+        self.bounds.update(walk_bounds(self.prog.top)[0])
         self.line('#include "kyrert.h"')
         self.line("")
         for g, t in self.ck.gtypes.items():

@@ -24,6 +24,8 @@ there. The second layer is a file, `lib/std.kyre`, and you load it with
 | `upper(s)`, `lower(s)`, `trim(s)` | string | |
 | `sort(l)` | list | sorts in place: numbers or strings |
 | `sort(l, cmp)` | list | sorts in place, `cmp(a, b)` says which comes first |
+| `map(l, f)` | list | a new list, one `f(x)` for each value in `l` |
+| `filter(l, f)` | list | a new list of the values where `f(x)` is true |
 | `reverse(l)` | list | turns the list around |
 | `push(l, v)` | list | adds to the end |
 | `pop(l)` | value | takes from the end |
