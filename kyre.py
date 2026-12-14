@@ -20,7 +20,7 @@ import shutil
 import sys
 import subprocess
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RT_DIR = os.path.join(HERE, "rt")
 LIB_DIR = os.path.join(HERE, "lib")
@@ -292,7 +292,7 @@ BUILTIN_NAMES = {
     "type", "ms", "split", "join", "upper", "lower", "trim", "sort",
     "reverse", "push", "pop", "keys", "vals", "has", "del", "sum",
     "min", "max", "abs", "sqrt", "floor", "ceil",     "list", "map", "input",
-    "argv", "args", "argc", "filter", "err", "is_err", "errmsg", "read", "json_parse", "json_emit",
+    "argv", "args", "argc", "filter", "err", "is_err", "errmsg", "read", "json_parse", "json_emit", "http_post",
 }
 
 
@@ -882,7 +882,7 @@ BUILTIN_RET = {
     "list": DYN, "map": DYN, "input": DYN, "in": INT, "filter": DYN,
     "argv": DYN, "args": DYN, "argc": INT,
     "err": DYN, "is_err": BOOL, "errmsg": DYN, "read": DYN,
-    "json_parse": DYN, "json_emit": DYN,
+    "json_parse": DYN, "json_emit": DYN, "http_post": DYN,
 }
 
 
@@ -1382,6 +1382,84 @@ def keep_bound(entry, end):
     return entry if end >= entry else None
 
 
+SAFE_ARG_FUNCS = {"p", "write", "len", "str", "int", "float", "upper", "lower",
+                  "trim", "is_err", "errmsg"}
+
+
+def count_name(node, name):
+    """How many times one name is mentioned in a piece of code."""
+    n = [0]
+    if isinstance(node, tuple):
+        if node and node[0] == "name":
+            if node[1] == name:
+                n[0] += 1
+            return n[0]
+        if node and node[0] == "lambda":
+            return 0
+        for x in node:
+            n[0] += count_name(x, name)
+    elif isinstance(node, list):
+        for x in node:
+            n[0] += count_name(x, name)
+    return n[0]
+
+
+def count_all(node, out):
+    """How often every name is mentioned, over the whole program."""
+    if isinstance(node, tuple):
+        if node and node[0] == "name":
+            out[node[1]] = out.get(node[1], 0) + 1
+        for x in node:
+            count_all(x, out)
+    elif isinstance(node, list):
+        for x in node:
+            count_all(x, out)
+
+
+def safe_use(node, priv, inside=False):
+    """True when every mention of a private name is a read that cannot keep it:
+    the target of its own assignment, an argument of a plain printer or a size
+    call, or a part of a string that is made out of it."""
+    if not isinstance(node, (tuple, list)):
+        return True
+    if isinstance(node, tuple):
+        if not node:
+            return True
+        if node[0] == "name":
+            return node[1] not in priv
+        if node[0] == "lambda":
+            names = set()
+            walk_names(node, names)
+            return not (names & priv)
+        if node[0] == "assign" and node[1] and node[1][0] == "name" and node[1][1] in priv:
+            if node[3] and node[3][0] == "name" and node[3][1] in priv and node[3][1] != node[1][1]:
+                return False      # t = s puts the same bytes under two names
+            return safe_use(node[3], priv, True)
+        if node[0] == "call" and node[1] in SAFE_ARG_FUNCS:
+            return True
+        for x in node:
+            if not safe_use(x, priv, inside):
+                return False
+        return True
+    for x in node:
+        if not safe_use(x, priv, inside):
+            return False
+    return True
+
+
+def drop_names(body, loop_name, global_counts):
+    """Names this loop body builds that nothing else can reach."""
+    made = set()
+    assigned_names(body, made)
+    out = []
+    for n in sorted(made):
+        if n == loop_name:
+            continue
+        if global_counts.get(n, 0) != count_name(body, n):
+            continue
+        out.append(n)
+    return [n for n in out if safe_use(body, set(out))]
+
 def walk_bounds(body, lo=None):
     """For each statement in body: the lowest values known just before it runs,
     and the lowest values known after the whole body."""
@@ -1452,6 +1530,7 @@ class Gen:
         self.fnrefs = []        # program functions used as a value
         self.bounds = {}        # statement -> lowest values known there
         self.lo = {}            # lowest values known at the statement in hand
+        self.gcounts = {}       # name -> how often this function says it
 
     # -- output
     def line(self, s=""):
@@ -1792,6 +1871,18 @@ class Gen:
             self.line("}")
         self.line("")
 
+    def drop_here(self, body, loop_name):
+        """Strings this loop body builds and drops, so each turn can hand its
+        memory back. Names that can reach anything outside the loop are left
+        alone."""
+        if os.environ.get("KYRE_NO_DROP"):
+            return []
+        out = []
+        for n in drop_names(body, loop_name, getattr(self, "scope_counts", {})):
+            if self.vtype(n) in ("str", DYN):
+                out.append(n)
+        return out
+
     def gen_for(self, s):
         name, it, body, line = s[1], s[2], s[3], s[4]
         v = self.vname(name, line)
@@ -1804,8 +1895,11 @@ class Gen:
                 self.line("for (long long %s = %s; %s < %s; %s++) {" % (iv, ca, iv, cb, iv))
                 self.ind += 1
                 self.line("%s %s = %s;" % (ctype(vt), v, self.coerce(iv, INT, vt, line)))
+                drops = self.drop_here(body, name)
                 for st in body:
                     self.gen_stmt(st)
+                for d in drops:
+                    self.line("kx_drop(&%s);" % self.vname(d, line))
                 self.ind -= 1
                 self.line("}")
                 return
@@ -1827,8 +1921,11 @@ class Gen:
             self.line("while (kx_split_next(&%s, &%s)) {" % (iv, wv))
             self.ind += 1
             self.line("%s %s = %s;" % (ctype(vt), v, self.coerce(wv, DYN, vt, line)))
+            drops = self.drop_here(body, name)
             for st in body:
                 self.gen_stmt(st)
+            for d in drops:
+                self.line("kx_drop(&%s);" % self.vname(d, line))
             self.ind -= 1
             self.line("}")
             self.ind -= 1
@@ -1843,8 +1940,11 @@ class Gen:
         self.line("for (long long %s = 0; %s < %s.u.l->n; %s++) {" % (ix, ix, lst, ix))
         self.ind += 1
         self.line("%s %s = %s;" % (ctype(vt), v, self.coerce("%s.u.l->a[%s]" % (lst, ix), DYN, vt, line)))
+        drops = self.drop_here(body, name)
         for st in body:
             self.gen_stmt(st)
+        for d in drops:
+            self.line("kx_drop(&%s);" % self.vname(d, line))
         self.ind -= 1
         self.line("}")
         self.ind -= 1
@@ -2054,6 +2154,13 @@ class Gen:
         if name == "json_emit":
             need(1)
             return "kx_json_emit(%s, %d)" % (d[0], line), DYN
+        if name == "http_post":
+            # host, port, path, body and an optional timeout in milliseconds
+            if len(d) not in (4, 5):
+                raise CompileError(line, "http_post takes 4 or 5 arguments: host, port, path, body, milliseconds")
+            if len(d) == 4:
+                return "kx_http_post(%s, %s, %s, %s, kx_int(5000), %d)" % (d[0], d[1], d[2], d[3], line), DYN
+            return "kx_http_post(%s, %s, %s, %s, %s, %d)" % (d[0], d[1], d[2], d[3], d[4], line), DYN
         if name == "ms":
             need(0)
             return "kx_ms()", FLT
@@ -2293,6 +2400,8 @@ class Gen:
         self.cur_types = env
         self.cur_fn = name
         self.in_main = False
+        self.scope_counts = {}
+        count_all(f[3], self.scope_counts)
         rt = self.rtype()
         ps = []
         for i, (pn, pt) in enumerate(f[2]):
@@ -2345,6 +2454,9 @@ class Gen:
         self.in_main = True
         self.cur_types = dict(self.ck.gtypes)
         self.cur_fn = None
+        self.scope_counts = {}
+        for st in self.prog.top:
+            count_all(st, self.scope_counts)
         self.line("int main(int argc, char **argv) {")
         self.ind += 1
         self.line("kx_file = %s;" % cstr(os.path.basename(self.prog.main_file)))

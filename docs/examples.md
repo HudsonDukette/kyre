@@ -201,3 +201,44 @@ for byte.
 `kyre run` pays for the C compiler first: 858.9 ms for the same 1,000 records.
 `kyre build` once and the binary is 3.9 ms. The Python side pays for the
 interpreter on every run; the number above is what a user sees.
+
+## Talk to a local model
+
+`examples/talk.kyre` sends a prompt to a local model server and prints the
+reply. It needs no library: it calls `http_post` and reads the JSON.
+
+```
+kyre build examples/talk.kyre -o talk
+./talk "why is the sky blue?"
+./talk 127.0.0.1 8080 "your prompt"          another address
+./talk 127.0.0.1 8080 "hi" /v1/chat/completions
+```
+
+The server can be `llama-server` from llama.cpp:
+
+```
+llama-server -m model.gguf --port 8080
+```
+
+The program reads the `/completion` shape (`{"content": "..."}`) and the
+`/v1/chat/completions` shape (`choices[0].message.content`). When no server is
+there it says so and stops:
+
+```
+$ ./talk 127.0.0.1 8095 "hi"
+no answer: cannot connect to 127.0.0.1:8095
+is a model server on http://127.0.0.1:8095?
+```
+
+There is no model on the machine that built this page, so the demo was tested
+against `tools/stub_model.py`: 60 lines of Python that answer the same two
+shapes with a fixed body.
+
+```
+$ python3 tools/stub_model.py 8080
+$ ./talk "why is the sky blue?"
+stub reply to: why is the sky blue?
+```
+
+That output came from the stub, not from a model. The program itself is the
+same one that talks to `llama-server`.

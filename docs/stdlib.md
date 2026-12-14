@@ -109,3 +109,38 @@ You can keep libraries in one folder and point `KYRE_PATH` at it:
 ```sh
 export KYRE_PATH="$HOME/kyre-lib"
 ```
+
+## HTTP
+
+| call | what it does |
+|---|---|
+| `http_post(host, port, path, body, ms)` | send a POST with a JSON body, wait at most `ms` milliseconds |
+| `http_post(host, port, path, body)` | the same, waiting 5000 ms |
+| `reply(v)` (from `use std`) | turn a good result into a `Reply`: `status`, `headers`, `body` |
+| `answer(d)` (from `use std`) | the text inside a model reply |
+
+`http_post` gives back a map with three keys:
+
+- `status`: the status code as a number, such as 200.
+- `headers`: a map, with every header name in lower case.
+- `body`: the body as text.
+
+When the call fails it gives back an error value with `errmsg`. It fails when
+the host is unknown, when nothing listens on the port, when the server does not
+take the whole request, or when the reply has no status line.
+
+```kyre
+use std
+
+r = http_post("127.0.0.1", 8080, "/completion", json_emit({"prompt": "hi"}), 30000)
+if is_err(r)
+  p "no answer:", errmsg(r)
+else
+  rep = reply(r)
+  p rep.status
+  p json_parse(rep.body)["content"]
+```
+
+Plain TCP only. There is no TLS: `http://` works and `https://` does not. The
+call reads the whole reply before it parses it, and it closes the connection
+after one request.

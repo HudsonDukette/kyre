@@ -80,3 +80,25 @@ f clamp(x, lo, hi) -> any
 # A list of whole numbers from a up to but not including b.
 f to(b: int) -> list
   0..b
+
+# -- talking to a model over HTTP -------------------------------------------
+
+# What a server sent back: the status line as a number, every header, and the
+# body as text. status 0 never happens: a failed call is an error value.
+struct Reply
+  status: int
+  headers: map
+  body: str
+
+# Turn the value http_post gives back into a Reply.
+f reply(v) -> Reply
+  Reply(v["status"], v["headers"], v["body"])
+
+# The text inside a model reply. llama.cpp /completion puts it in "content";
+# /v1/chat/completions puts it in choices[0].message.content.
+f answer(d) -> str
+  if has(d, "content") return d["content"]
+  if has(d, "choices")
+    c = d["choices"]
+    if len(c) > 0 return c[0]["message"]["content"]
+  ""

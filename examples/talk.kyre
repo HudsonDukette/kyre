@@ -1,0 +1,46 @@
+# talk.kyre: send a prompt to a local model server and print its reply.
+#
+#   kyre build examples/talk.kyre -o talk
+#   ./talk "why is the sky blue?"
+#   ./talk 127.0.0.1 8080 "your prompt"        another address
+#   ./talk 127.0.0.1 8080 "hi" /v1/chat/completions
+#
+# The server speaks llama.cpp's /completion, or the OpenAI shape at
+# /v1/chat/completions:
+#   llama-server -m model.gguf --port 8080
+#
+# Plain TCP only: http:// addresses work, https:// does not.
+
+use std
+
+a = argv()
+host = "127.0.0.1"
+port = 8080
+path = "/completion"
+prompt = "Say hello in one short sentence."
+if len(a) == 1 prompt = a[0]
+if len(a) >= 3
+  host = a[0]
+  port = int(a[1])
+  prompt = a[2]
+if len(a) >= 4 path = a[3]
+
+body = json_emit({"prompt": prompt, "n_predict": 128, "temperature": 0.2})
+r = http_post(host, port, path, body, 120000)
+
+if is_err(r)
+  p "no answer:", errmsg(r)
+  p "is a model server on http://{host}:{port}?"
+else
+  rep = reply(r)
+  if rep.status != 200
+    p "the server said", rep.status
+    p rep.body
+  else
+    d = json_parse(rep.body)
+    if is_err(d)
+      p "the reply is not JSON:", rep.body
+    else
+      text = answer(d)
+      if text == "" p "no text in the reply:", rep.body
+      else p text

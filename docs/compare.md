@@ -339,3 +339,44 @@ and `//`, and the text of five error messages.
   language look better.
 
 Run `python3 bench/run.py` yourself on your own machine for your own numbers.
+
+## Kyre 1.1.0
+
+The four programs again, after the HTTP client and the freeing pass:
+
+| task | Kyre ms | Python ms | Rust ms | Python / Kyre | Kyre / Rust |
+|---|---|---|---|---|---|
+| loop | 19.665 | 300.725 | 17.781 | 15.3x | 1.11x |
+| fib | 1.249 | 89.535 | 1.955 | 71.7x | 0.64x |
+| sieve | 107.869 | 4026.867 | 112.672 | 37.3x | 0.96x |
+| wordfreq | 0.050 | 0.323 | 0.051 | 6.5x | 0.98x |
+
+Code length in the same run: 40 lines and 758 characters for Kyre, 65 lines and
+1153 characters for Python, 84 lines and 1862 characters for Rust. Against
+Python that is 38.5 % fewer lines and 34.3 % fewer characters.
+
+## Memory
+
+A loop that builds one string per turn and drops it:
+
+```kyre
+total = 0
+for i in 0..1000000
+  s = "n=" + i
+  total += len(s)
+p total
+```
+
+The program reads `VmHWM` (the peak memory) from `/proc/self/status` before it
+stops. Two builds of the same file, one with the freeing pass off:
+
+| turns | peak, freeing off | peak, freeing on |
+|---|---|---|
+| 1,000,000 | 64,404 KB | 1,876 KB |
+| 2,000,000 | not run | 2,000 KB |
+
+The 2,000,000 figure shows the peak stays flat: the loop hands each string back
+at the end of the turn.
+
+Freeing only touches a string that no other name, list, map or field can reach.
+`KYRE_NO_DROP=1` turns the pass off, which is how the "off" column was measured.

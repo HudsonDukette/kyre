@@ -13,6 +13,11 @@
 #include <string.h>
 #include <math.h>
 #include <stdarg.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netdb.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -750,6 +755,30 @@ KX_HOT long long kx_truth(KVal v) {
 
 static const char *kx_kind(KVal v);
 
+/* Write a value into the caller's buffer when it has no text of its own. The
+ * result points at that buffer and owns nothing, so joining costs no
+ * allocation for the number, the bool or nil. */
+static KStr kx_str_tmp(KVal v, char *buf, size_t cap) {
+  KStr s;
+  if (v.t == T_STR) return v.u.s;
+  s.cap = 0;
+  if (v.t == T_INT) {
+    snprintf(buf, cap, "%lld", v.u.i);
+  } else if (v.t == T_FLT) {
+    kx_fmt_flt(v.u.d, buf, cap);
+  } else if (v.t == T_BOOL) {
+    memcpy(buf, v.u.i ? "true" : "false", v.u.i ? 4 : 5);
+    buf[v.u.i ? 4 : 5] = 0;
+  } else if (v.t == T_NIL) {
+    memcpy(buf, "nil", 4);
+  } else {
+    return kx_str_of_val(v);
+  }
+  s.p = buf;
+  s.n = (long long)strlen(buf);
+  return s;
+}
+
 KX_HOT KVal kx_add(KVal a, KVal b, long long line) {
   if (a.t == T_ERR) return a;
   if (b.t == T_ERR) return b;
@@ -759,9 +788,10 @@ KX_HOT KVal kx_add(KVal a, KVal b, long long line) {
     return kx_int(a.u.i + b.u.i);
   }
   if (a.t == T_STR || b.t == T_STR) {
-    KVal av = (a.t == T_STR) ? a : kx_str_val(a);
-    KVal bv = (b.t == T_STR) ? b : kx_str_val(b);
-    return kx_str_cat(av, bv);
+    char ba[64], bb[64];
+    KStr av = kx_str_tmp(a, ba, sizeof ba);
+    KStr bv = kx_str_tmp(b, bb, sizeof bb);
+    return kx_str_cat(kx_str_cap(av.p, av.n, av.cap), kx_str_cap(bv.p, bv.n, bv.cap));
   }
   if (a.t == T_LIST && b.t == T_LIST) {
     KList *l = kx_list_new();
@@ -1925,4 +1955,146 @@ KX_HOT KVal kx_json_emit(KVal v, long long line) {
   kx_j_emit_into(&b, v);
   if (!b.p) return kx_str("");
   return kx_str_take(b.p, b.n);
+}
+
+
+/* ---------- giving a value back ---------- */
+
+/* A loop that builds a string and never lets it out can hand the memory back
+ * at the end of each turn. kx_drop only touches what this program made: a
+ * string with no room of its own (cap 0) points into another string, so it is
+ * left alone. */
+static void kx_drop(KVal *v) {
+  if (!v) return;
+  if (v->t == T_STR && v->u.s.cap > 0 && v->u.s.p) free(v->u.s.p);
+  v->t = T_NIL;
+  v->u.s.p = 0;
+  v->u.s.n = 0;
+  v->u.s.cap = 0;
+}
+
+/* ---------- HTTP over plain TCP ---------- */
+
+/* http_post(host, port, path, body, ms) sends a POST with a JSON body and
+ * waits up to ms milliseconds. The reply is a map: status, headers, body.
+ * Anything that goes wrong is an error value, never a crash. Plain TCP only:
+ * no TLS, so a local model server on http://127.0.0.1 works and https does
+ * not. */
+KX_HOT KVal kx_http_post(KVal host, KVal port, KVal path, KVal body, KVal ms_limit, long long line) {
+  KStr h = kx_str_of_val(host);
+  KStr pa = kx_str_of_val(path);
+  KStr bo = kx_str_of_val(body);
+  long long portn = kx_as_int(port, line);
+  long long limit = ms_limit.t == T_FLT ? (long long)ms_limit.u.d : kx_as_int(ms_limit, line);
+  if (limit <= 0) limit = 5000;
+
+  struct addrinfo hints, *res = 0;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  char portbuf[16];
+  snprintf(portbuf, sizeof portbuf, "%lld", portn);
+  int gai = getaddrinfo(h.p, portbuf, &hints, &res);
+  if (gai != 0) return kx_err(kx_concat(2, kx_str("cannot find host "), kx_str(h.p)), line);
+
+  int fd = -1;
+  for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd < 0) continue;
+    /* a connect that hangs must not hang the program */
+    struct timeval tv;
+    tv.tv_sec = limit / 1000;
+    tv.tv_usec = (limit % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+    close(fd);
+    fd = -1;
+  }
+  freeaddrinfo(res);
+  if (fd < 0) {
+    char buf[160];
+    snprintf(buf, sizeof buf, "cannot connect to %s:%lld", h.p, portn);
+    return kx_err(kx_str(buf), line);
+  }
+
+  KBuf req = {0};
+  kb_add(&req, "POST ", 5);
+  kb_add(&req, pa.p, pa.n);
+  kb_add(&req, " HTTP/1.0\r\nHost: ", 18);
+  kb_add(&req, h.p, h.n);
+  kb_add(&req, "\r\nContent-Type: application/json\r\nContent-Length: ", 50);
+  char lenbuf[32];
+  snprintf(lenbuf, sizeof lenbuf, "%lld", bo.n);
+  kb_add(&req, lenbuf, (long long)strlen(lenbuf));
+  kb_add(&req, "\r\nConnection: close\r\n\r\n", 23);
+  kb_add(&req, bo.p, bo.n);
+
+  long long sent = 0;
+  while (sent < req.n) {
+    ssize_t w = send(fd, req.p + sent, (size_t)(req.n - sent), 0);
+    if (w <= 0) break;
+    sent += (long long)w;
+  }
+  if (req.p) free(req.p);
+  if (sent < req.n) {
+    close(fd);
+    return kx_err(kx_str("the server did not take the whole request"), line);
+  }
+
+  /* read the whole reply, then split it: headers first, body after */
+  KBuf in = {0};
+  char buf[8192];
+  for (;;) {
+    ssize_t got = recv(fd, buf, sizeof buf, 0);
+    if (got <= 0) break;
+    kb_add(&in, buf, (long long)got);
+  }
+  close(fd);
+  if (!in.p) return kx_err(kx_str("the server sent nothing back"), line);
+
+  long long head_end = -1;
+  for (long long i = 0; i + 3 < in.n; i++) {
+    if (in.p[i] == '\r' && in.p[i+1] == '\n' && in.p[i+2] == '\r' && in.p[i+3] == '\n') {
+      head_end = i;
+      break;
+    }
+  }
+  if (head_end < 0) return kx_err(kx_str("the reply has no header end"), line);
+
+  long long status = 0;
+  long long sp = -1;
+  for (long long i = 0; i < head_end && i < 64; i++) {
+    if (in.p[i] == ' ') { sp = i; break; }
+  }
+  if (sp > 0) status = strtoll(in.p + sp + 1, 0, 10);
+  if (status < 100 || status > 599) return kx_err(kx_str("the reply has no status code"), line);
+
+  KMap *hm = kx_map_new();
+  long long i = sp + 4;
+  if (i < 0) i = 0;
+  while (i < head_end) {
+    long long e = i;
+    while (e + 1 < head_end && !(in.p[e] == '\r' && in.p[e+1] == '\n')) e++;
+    long long colon = -1;
+    for (long long k = i; k < e; k++) if (in.p[k] == ':') { colon = k; break; }
+    if (colon > i) {
+      long long v = colon + 1;
+      while (v < e && in.p[v] == ' ') v++;
+      KVal key = kx_strn(in.p + i, colon - i);
+      for (long long k = 0; k < key.u.s.n; k++) {
+        char c = key.u.s.p[k];
+        if (c >= 'A' && c <= 'Z') key.u.s.p[k] = (char)(c - 'A' + 'a');
+      }
+      kx_map_set(hm, key, kx_strn(in.p + v, e - v));
+    }
+    i = e + 2;
+  }
+
+  KVal out = kx_map_of(3,
+    kx_str("status"), kx_int(status),
+    kx_str("headers"), kx_map_val(hm),
+    kx_str("body"), kx_strn(in.p + head_end + 4, in.n - head_end - 4));
+  free(in.p);
+  return out;
 }

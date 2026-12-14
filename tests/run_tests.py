@@ -5,10 +5,13 @@
 # matches exactly. Error cases must stop with code 1 and name the line.
 import importlib.machinery
 import importlib.util
+import json as _json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
+import http.server
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -360,6 +363,88 @@ ARG_CASES = [
 ]
 
 
+def start_stub():
+    """A stand-in for llama-server. It speaks the two shapes the talk example
+    knows, and /slow answers late so a timeout can be tested."""
+    import time
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(n)
+            try:
+                asked = _json.loads(body)["prompt"]
+            except Exception:  # noqa: BLE001
+                asked = "?"
+            if self.path == "/slow":
+                time.sleep(2)
+            if self.path.startswith("/v1/chat"):
+                out = {"choices": [{"message": {"role": "assistant",
+                                                "content": "stub reply to: " + asked}}]}
+            else:
+                out = {"content": "stub reply to: " + asked, "stop": True}
+            raw = _json.dumps(out).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+STUB = start_stub()
+STUB_PORT = STUB.server_address[1]
+
+NET_CASES = [
+    ("http_status",
+     'r = http_post("127.0.0.1", @@PORT@@, "/completion", json_emit({"prompt": "hi"}), 5000)\n'
+     'p r["status"]\n', "200\n"),
+    ("http_header",
+     'r = http_post("127.0.0.1", @@PORT@@, "/completion", json_emit({"prompt": "hi"}), 5000)\n'
+     'p r["headers"]["content-type"]\n', "application/json\n"),
+    ("http_body_json",
+     'r = http_post("127.0.0.1", @@PORT@@, "/completion", json_emit({"prompt": "hi"}), 5000)\n'
+     'p json_parse(r["body"])["content"]\n', "stub reply to: hi\n"),
+    ("http_chat_shape",
+     'r = http_post("127.0.0.1", @@PORT@@, "/v1/chat/completions", json_emit({"prompt": "yo"}), 5000)\n'
+     'p json_parse(r["body"])["choices"][0]["message"]["content"]\n', "stub reply to: yo\n"),
+    ("http_refused",
+     'r = http_post("127.0.0.1", 1, "/x", "{}", 300)\n'
+     'p is_err(r), errmsg(r)\n', "true cannot connect to 127.0.0.1:1\n"),
+    ("http_timeout",
+     'r = http_post("127.0.0.1", @@PORT@@, "/slow", "{}", 300)\n'
+     'p is_err(r)\n', "true\n"),
+    ("http_reply_struct",
+     'use std\n'
+     'r = http_post("127.0.0.1", @@PORT@@, "/completion", json_emit({"prompt": "hi"}), 5000)\n'
+     'rep = reply(r)\n'
+     'p rep.status, len(rep.body) > 0, rep.headers["content-type"]\n',
+     "200 true application/json\n"),
+]
+
+EMIT_CASES = [
+    # name, src, must contain, must not contain
+    ("drop_loop_string",
+     'for i in 0..10\n  s = "n=" + i\n  p len(s)\n', "kx_drop", None),
+    ("drop_in_function",
+     'f go()\n  for i in 0..3\n    s = "x" + i\n    p s\n'
+     'go()\np "end"\n', "kx_drop", None),
+    ("keep_string_used_after",
+     'for i in 0..3\n  s = "n=" + i\np s\n', None, "kx_drop"),
+    ("keep_copied_string",
+     'for i in 0..3\n  s = "n=" + i\n  t = s\n  p t\n', None, "kx_drop"),
+    ("keep_value_in_list",
+     'out = []\nfor i in 0..3\n  s = "n=" + i\n  push(out, s)\np out\n', None, "kx_drop"),
+]
+
+
 def run_one(src, name, tmpdir, args=()):
     path = os.path.join(tmpdir, name + ".kyre")
     with open(path, "w") as fh:
@@ -468,6 +553,44 @@ def main():
                 fails.append((name, "want %r, got %r" % (want, res.stdout)))
             elif res.returncode != 0:
                 fails.append((name, "exit %d: %s" % (res.returncode, res.stderr)))
+
+    for name, src, want in NET_CASES:
+        total += 1
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                res = run_one(src.replace("@@PORT@@", str(STUB_PORT)), name, td)
+            except Exception as e:  # noqa: BLE001
+                fails.append((name, "crashed: %r" % (e,)))
+                continue
+            if res.stdout != want:
+                fails.append((name, "want %r, got %r" % (want, res.stdout)))
+            elif res.returncode != 0:
+                fails.append((name, "exit %d: %s" % (res.returncode, res.stderr)))
+
+    # the talk example, run against the stub
+    total += 1
+    with tempfile.TemporaryDirectory() as td:
+        binary = kyrec.build(os.path.join(ROOT, "examples", "talk.kyre"))
+        res = subprocess.run([binary, "127.0.0.1", str(STUB_PORT), "hi"],
+                             capture_output=True, text=True, timeout=60)
+        if res.stdout != "stub reply to: hi\n":
+            fails.append(("talk_example", "want %r, got %r" % ("stub reply to: hi\n", res.stdout)))
+
+    for name, src, must, must_not in EMIT_CASES:
+        total += 1
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, name + ".kyre")
+            with open(path, "w") as fh:
+                fh.write(src)
+            try:
+                code = kyrec.compile_file(path)
+            except kyrec.KyreError as e:
+                fails.append((name, "compile error: " + e.render()))
+                continue
+            if must and must not in code:
+                fails.append((name, "wanted %r in the C code" % must))
+            if must_not and must_not in code:
+                fails.append((name, "did not want %r in the C code" % must_not))
 
     for name, why in fails:
         print("FAIL %-28s %s" % (name, why))

@@ -4,7 +4,7 @@ A small, fast programming language built for code written by AI.
 
 By **Hudson Dukette**.
 
-Version 1.0.0. Docs: https://kyre-docs-pmeatg.freebuff.site
+Version 1.1.0. Docs: https://kyre-docs-pmeatg.freebuff.site
 
 Kyre aims at three things:
 
@@ -73,13 +73,13 @@ opt-level=3 -C target-cpu=native`.
 
 | task | Kyre | Python | Rust | Kyre vs Python | Kyre vs Rust |
 |---|---|---|---|---|---|
-| loop, 5M hash rounds | 16.3 ms | 423.0 ms | 16.0 ms | 26.0x faster | level |
-| fib(30) | 1.27 ms | 97.3 ms | 1.92 ms | 76.4x faster | 1.51x faster |
-| sieve to 1,000,000 | 134.2 ms | 4802 ms | 123.7 ms | 35.8x faster | 1.08x slower |
-| word count | 0.048 ms | 0.300 ms | 0.049 ms | 6.2x faster | level |
+| loop, 5M hash rounds | 19.7 ms | 300.7 ms | 17.8 ms | 15.3x faster | 1.11x slower |
+| fib(30) | 1.25 ms | 89.5 ms | 1.96 ms | 71.7x faster | 1.57x faster |
+| sieve to 1,000,000 | 107.9 ms | 4027 ms | 112.7 ms | 37.3x faster | 1.04x faster |
+| word count | 0.050 ms | 0.323 ms | 0.051 ms | 6.5x faster | level |
 
 Kyre is faster than Python on all four tasks, faster than Rust on `fib` and the
-sieve, and level with Rust on the counting loop. The machine moves by 10 to 25
+sieve in this run, and level with Rust on the counting loop. The machine moves by 10 to 25
 percent between runs, so treat the last column as "level" for anything near
 1.0; the same command run twice is in [docs/compare.md](docs/compare.md)
 together with every number on this page.
@@ -91,57 +91,87 @@ comment, and the characters with the spaces taken out:
 
 | task | Kyre lines | Kyre chars | Python lines | Python chars | Rust lines | Rust chars |
 |---|---|---|---|---|---|---|
-| loop | 7 | 99 | 11 | 174 | 20 | 362 |
-| fib | 6 | 71 | 8 | 134 | 12 | 173 |
-| sieve | 14 | 155 | 17 | 217 | 24 | 285 |
-| word count | 9 | 191 | 13 | 242 | 19 | 410 |
-| **all four** | **36** | **516** | **49** | **767** | **75** | **1230** |
+| loop | 8 | 143 | 15 | 252 | 22 | 509 |
+| fib | 7 | 105 | 12 | 185 | 14 | 249 |
+| sieve | 15 | 253 | 21 | 390 | 26 | 524 |
+| word count | 10 | 257 | 17 | 326 | 22 | 580 |
+| **all four** | **40** | **758** | **65** | **1153** | **84** | **1862** |
 
-Against Python: 26.5 % fewer lines and 32.7 % fewer characters. Against Rust:
-52.0 % fewer lines and 58.0 % fewer characters.
+Against Python: 38.5 % fewer lines and 34.3 % fewer characters. Against Rust:
+52.4 % fewer lines and 59.3 % fewer characters.
 
-The goal is 30 % shorter than Python. In lines Kyre is at 26.5 %, so the goal is
-not reached. In characters it is at 32.7 %, so it is reached.
+The goal is 30 % shorter than Python. Both counts pass it in this run.
 
-Where the lines still go: the sieve, at 14 lines against 17, because the trial
-division needs a flag, a divisor and a break. `fib` and the word count are at
-25 % and 31 %. The counting loop is at 36 %: three lines of body in Kyre against
-six in Python.
+Where the lines still go: the sieve, at 15 lines against 21, because the trial
+division needs a flag, a divisor and a break. `fib` is at 6 lines against 12,
+the word count at 9 against 17.
 
 ## In this repo
 
 | path | what it is |
 |---|---|
 | `kyre`, `duk` | the commands (`duk` is the old short name, same compiler) |
-| `kyre.py` | the whole compiler: 2,565 lines |
-| `rt/kyrert.h` | the C runtime every program uses: 1,928 lines |
+| `kyre.py` | the whole compiler: 2,677 lines |
+| `rt/kyrert.h` | the C runtime every program uses: 2,100 lines |
 | `lib/std.kyre` | the standard library, written in Kyre |
 | `docs/` | the manual: install, first program, syntax, library, comparison |
 | `bench/` | the same four tasks in Kyre, Python and Rust, and `run.py` |
-| `tests/` | 216 tests, run with `kyre test` |
-| `examples/` | a Markov generator, a word-frequency CLI and a JSONL extractor, each with a Python twin |
+| `tests/` | 229 tests, run with `kyre test` |
+| `examples/` | a Markov generator, a word-frequency CLI, a JSONL extractor and a model talker |
 
-## Kyre 1.0
+## Kyre 1.1
 
-Version 1.0 means the language is complete enough to write real programs, and
-the parts that are here do not change under you: the syntax, the types, the
-library, the error values and the JSON calls. Two real programs at 3.8x and
-6.5x Python's speed, and one at 30.8x, are in `examples/`.
+Version 1.1 lets a Kyre program talk to a local model server, and stops a loop
+from leaking the strings it builds and drops.
 
-What 1.0 includes: structs with plain field reads, named functions as values,
-`map`/`filter`, blocks of one statement on one line, error values, `read(path)`,
-`json_parse` and `json_emit`, raw strings, `use` with `lib/std.kyre`, and 216
-tests.
+What 1.1 includes: `http_post(host, port, path, body, timeout_ms)` for plain
+TCP, a `Reply` struct in `lib/std.kyre`, `examples/talk.kyre` against a local
+`llama-server`, and a freeing pass that hands back the memory of a string a loop
+builds and never lets out.
 
-What 1.0 does not have, and is honest about:
+What 1.1 does not have, and is honest about:
 
-- Memory is never freed. A long-running program grows. There is no arena and no
-  collector yet.
-- No threads, sockets or HTTP. `read(path)` is the only file call, and there is
-  no way to write a file.
+- No TLS. `http_post` speaks `http://` only, so a local model server works and
+  `https://api.…` does not. TLS needs a library, and Kyre ships without one.
+- No threads and no keep-alive: one request per connection, and the reply is
+  read to the end before it is parsed.
+- No way to write a file. A reply goes to stdout.
+- Freeing covers strings a loop builds and drops. A string stored in a list, a
+  map, a field or a name used after the loop is left alone, and memory still
+  grows in a program that keeps every value it makes.
 - `kyre run` compiles the C first, so it starts in about 0.7 to 0.9 s. Use
   `kyre build` once and run the binary when start-up matters.
 - A module cannot keep its own top-level values.
+
+## New in 1.1.0
+
+- **HTTP over plain TCP.** `http_post(host, port, path, body, ms)` sends a POST
+  with a JSON body. It gives back a map with `status`, `headers` and `body`, or
+  an error value that says what went wrong. `use std` gives `reply(v)`, which
+  turns that map into a `Reply` struct with `status: int`, `headers: map` and
+  `body: str`.
+
+```kyre
+use std
+
+r = http_post("127.0.0.1", 8080, "/completion", json_emit({"prompt": "hi"}), 30000)
+if is_err(r)
+  p "no answer:", errmsg(r)
+else
+  rep = reply(r)
+  p rep.status, json_parse(rep.body)["content"]
+```
+
+- **`examples/talk.kyre`**: sends a prompt to a local `llama-server` and prints
+  the reply. It reads `/completion` and `/v1/chat/completions`, so it works with
+  llama.cpp and with an OpenAI-shaped server. `tools/stub_model.py` answers the
+  same two shapes, so the demo runs with no model.
+- **A loop hands back the strings it drops.** When a loop body builds a string
+  and nothing outside the loop can reach it, Kyre frees it at the end of the
+  turn. Joined numbers no longer build a second copy: the text goes into the
+  join as it is. One million turns of `s = "n=" + i` peak at **1,876 KB** with
+  the freeing on, against **64,404 KB** with `KYRE_NO_DROP=1`.
+- 229 tests, run with `kyre test`.
 
 ## New in 1.0.0
 
@@ -166,7 +196,7 @@ p type(keys(m)[0]) # int
 - **`examples/extract.kyre`**: reads a JSONL file of 1,000 records, pulls a
   field, builds a prompt, and writes JSONL. 3.9 ms against Python's 120.3 ms:
   30.8x faster. See [docs/examples.md](docs/examples.md).
-- 216 tests, run with `kyre test`.
+- 216 tests, run with `kyre test` (229 after 1.1.0).
 
 ## New in 0.10.0
 
